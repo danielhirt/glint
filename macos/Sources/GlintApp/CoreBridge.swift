@@ -133,6 +133,21 @@ enum ItemKind: String, Decodable {
     case app
     case snippet
     case file
+    case systemAction = "system_action"
+}
+
+struct ActionConfirmation: Codable, Equatable, Sendable {
+    let title: String
+    let message: String
+    let confirmLabel: String
+    let destructive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case message
+        case confirmLabel = "confirm_label"
+        case destructive
+    }
 }
 
 struct SearchResult: Decodable, Equatable {
@@ -144,8 +159,15 @@ struct SearchResult: Decodable, Equatable {
     let isRunning: Bool
     let isDirectory: Bool
     let keyword: String?
+    let actionKey: String?
+    let icon: String?
+    let confirmation: ActionConfirmation?
     let matchIndices: [Int]
     let score: Int64
+
+    var requiresConfirmation: Bool {
+        confirmation != nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -156,8 +178,28 @@ struct SearchResult: Decodable, Equatable {
         case isRunning = "is_running"
         case isDirectory = "is_directory"
         case keyword
+        case actionKey = "action_key"
+        case icon
+        case confirmation
         case matchIndices = "match_indices"
         case score
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(ItemKind.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        subtitle = try c.decode(String.self, forKey: .subtitle)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        isDirectory = try c.decodeIfPresent(Bool.self, forKey: .isDirectory) ?? false
+        keyword = try c.decodeIfPresent(String.self, forKey: .keyword)
+        actionKey = try c.decodeIfPresent(String.self, forKey: .actionKey)
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        confirmation = try c.decodeIfPresent(ActionConfirmation.self, forKey: .confirmation)
+        matchIndices = try c.decodeIfPresent([Int].self, forKey: .matchIndices) ?? []
+        score = try c.decode(Int64.self, forKey: .score)
     }
 }
 
@@ -228,6 +270,27 @@ final class CoreBridge {
         json.withCString { ptr in
             glint_engine_set_apps_json(handle, ptr)
         }
+    }
+
+    func setSupportedActions(_ actionKeys: [String]) {
+        guard let data = try? encoder.encode(actionKeys),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return
+        }
+        json.withCString { ptr in
+            glint_engine_set_supported_actions_json(handle, ptr)
+        }
+    }
+
+    func builtinActionKeys() -> [String] {
+        guard let raw = takeString(glint_engine_builtin_action_keys_json(handle)),
+              let data = raw.data(using: .utf8),
+              let keys = try? decoder.decode([String].self, from: data)
+        else {
+            return []
+        }
+        return keys
     }
 
     func recordActivation(appID: String) {

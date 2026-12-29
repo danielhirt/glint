@@ -26,6 +26,8 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Glint uses Finder automation only when you run the Empty Trash system action.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

@@ -16,6 +16,8 @@ char *glint_engine_get_config_json(const GlintEngine *engine);
 char *glint_engine_reload_if_changed_json(GlintEngine *engine);
 char *glint_engine_force_reload_json(GlintEngine *engine);
 void glint_engine_set_apps_json(GlintEngine *engine, const char *apps_json);
+void glint_engine_set_supported_actions_json(GlintEngine *engine, const char *keys_json);
+char *glint_engine_builtin_action_keys_json(const GlintEngine *engine);
 void glint_engine_record_activation(GlintEngine *engine, const char *app_id);
 void glint_engine_set_frontmost_app(GlintEngine *engine, const char *app_id);
 char *glint_engine_search_json(const GlintEngine *engine, const char *query);

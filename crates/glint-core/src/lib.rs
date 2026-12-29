@@ -1,9 +1,11 @@
+pub mod actions;
 pub mod config;
 pub mod frecency;
 pub mod fuzzy;
 pub mod search;
 pub mod snippets;
 
+use actions::{ActionRegistry, SystemAction};
 use chrono::Local;
 use config::{Config, HotkeySpec, Paths};
 use frecency::FrecencyStore;
@@ -13,7 +15,7 @@ use snippets::{
     IndexedSnippet, RenderContext, Snippet, SnippetPayload, index_snippets, load_snippets,
     render_snippet, save_snippets,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +42,8 @@ pub struct Engine {
     config: Config,
     apps: Vec<AppEntry>,
     snippets: Vec<IndexedSnippet>,
+    actions: ActionRegistry,
+    supported_action_keys: Option<HashSet<String>>,
     frecency: FrecencyStore,
     recent_activations: HashMap<String, i64>,
     frontmost_app_id: Option<String>,
@@ -78,6 +82,8 @@ impl Engine {
             config,
             apps: Vec::new(),
             snippets,
+            actions: ActionRegistry::builtin(),
+            supported_action_keys: None,
             frecency,
             recent_activations: HashMap::new(),
             frontmost_app_id: None,
@@ -155,6 +161,27 @@ impl Engine {
         &self.snippets
     }
 
+    pub fn actions(&self) -> &[SystemAction] {
+        self.actions.actions()
+    }
+
+    pub fn builtin_action_keys(&self) -> Vec<String> {
+        self.actions.action_keys()
+    }
+
+    /// Limits searchable system actions to the keys supported by the active platform host.
+    pub fn set_supported_action_keys(&mut self, keys: Vec<String>) {
+        self.supported_action_keys = Some(keys.into_iter().collect());
+    }
+
+    pub fn register_action(&mut self, action: SystemAction) {
+        self.actions.register(action);
+    }
+
+    pub fn get_action_by_id(&self, id: &str) -> Option<&SystemAction> {
+        self.actions.get_by_id(id)
+    }
+
     pub fn reload_if_changed(&mut self) -> ReloadReport {
         self.reload(false)
     }
@@ -212,10 +239,25 @@ impl Engine {
 
     pub fn search(&self, query: &str, limit: Option<usize>) -> Vec<SearchResult> {
         let max = limit.unwrap_or(self.config.appearance.max_results);
+        let filtered_actions: Vec<SystemAction>;
+        let active_actions: &[SystemAction] = match &self.supported_action_keys {
+            Some(supported) => {
+                filtered_actions = self
+                    .actions
+                    .actions()
+                    .iter()
+                    .filter(|a| supported.contains(&a.action_key))
+                    .cloned()
+                    .collect();
+                &filtered_actions
+            }
+            None => self.actions.actions(),
+        };
         search_items(
             query,
             &self.apps,
             &self.snippets,
+            active_actions,
             &self.frecency,
             &self.recent_activations,
             self.frontmost_app_id.as_deref(),
@@ -526,6 +568,19 @@ content = "Hello {{clipboard}}!"
 
         let reloaded_after_delete = Engine::new(paths);
         assert!(reloaded_after_delete.snippets().is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_filters_system_actions_by_host_supported_keys() {
+        let (root, paths) = temp_paths("supported-actions");
+        let mut engine = Engine::new(paths);
+        engine.set_supported_action_keys(vec!["sleep".to_string()]);
+
+        assert_eq!(engine.search("sleep", None).len(), 1);
+        assert!(engine.search("empty trash", None).is_empty());
+        assert!(engine.search("close all", None).is_empty());
 
         let _ = fs::remove_dir_all(root);
     }

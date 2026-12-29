@@ -1,3 +1,4 @@
+use crate::actions::{ActionConfirmation, SystemAction};
 use crate::frecency::FrecencyStore;
 use crate::fuzzy::fuzzy_match;
 use crate::snippets::IndexedSnippet;
@@ -38,6 +39,7 @@ pub enum ItemKind {
     App,
     Snippet,
     File,
+    SystemAction,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +53,12 @@ pub struct SearchResult {
     #[serde(default)]
     pub is_directory: bool,
     pub keyword: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ActionConfirmation>,
     pub match_indices: Vec<usize>,
     pub score: i64,
 }
@@ -66,6 +74,7 @@ pub fn search_items(
     raw_query: &str,
     apps: &[AppEntry],
     snippets: &[IndexedSnippet],
+    actions: &[SystemAction],
     frecency: &FrecencyStore,
     recent_activations: &HashMap<String, i64>,
     frontmost_app_id: Option<&str>,
@@ -112,6 +121,9 @@ pub fn search_items(
                         is_running: app.is_running,
                         is_directory: false,
                         keyword: None,
+                        action_key: None,
+                        icon: None,
+                        confirmation: None,
                         match_indices: Vec::new(),
                         score: frecency_bonus + running_bonus + activation_bonus,
                     },
@@ -150,10 +162,62 @@ pub fn search_items(
                     is_running: app.is_running,
                     is_directory: false,
                     keyword: None,
+                    action_key: None,
+                    icon: None,
+                    confirmation: None,
                     match_indices,
                     score: base_score + frecency_bonus + query_pick_bonus + running_bonus,
                 },
             });
+        }
+
+        // System actions require at least 3 characters and a word-prefix match on the title
+        // or a keyword, and skip general frecency so short/accidental queries never rank a
+        // destructive or power command above apps or suppress file search.
+        if query.chars().count() >= 3 {
+            for action in actions {
+                let title_match = if has_word_prefix_match(query, &action.title) {
+                    fuzzy_match(query, &action.title)
+                } else {
+                    None
+                };
+                let best_keyword_score = action
+                    .keywords
+                    .iter()
+                    .filter(|kw| has_word_prefix_match(query, kw))
+                    .filter_map(|kw| fuzzy_match(query, kw).map(|m| (m.score - 12).min(180)))
+                    .max();
+
+                let (base_score, match_indices) = match (title_match, best_keyword_score) {
+                    (Some(tm), Some(ks)) if ks > tm.score => (ks, Vec::new()),
+                    (Some(tm), _) => (tm.score, tm.positions),
+                    (None, Some(ks)) => (ks, Vec::new()),
+                    (None, None) => continue,
+                };
+
+                let query_pick_bonus =
+                    query_pick_bonus_for(frecency.query_score_at(query, &action.id, now_secs));
+
+                ranked.push(RankedResult {
+                    tier: TIER_NORMAL,
+                    recency_tiebreaker: 0,
+                    result: SearchResult {
+                        id: action.id.clone(),
+                        kind: ItemKind::SystemAction,
+                        title: action.title.clone(),
+                        subtitle: action.subtitle.clone(),
+                        path: None,
+                        is_running: false,
+                        is_directory: false,
+                        keyword: None,
+                        action_key: Some(action.action_key.clone()),
+                        icon: Some(action.icon.clone()),
+                        confirmation: action.confirmation.clone(),
+                        match_indices,
+                        score: base_score + query_pick_bonus,
+                    },
+                });
+            }
         }
     }
 
@@ -179,6 +243,9 @@ pub fn search_items(
                     is_running: false,
                     is_directory: false,
                     keyword,
+                    action_key: None,
+                    icon: None,
+                    confirmation: None,
                     match_indices: Vec::new(),
                     score: frecency_bonus,
                 },
@@ -227,6 +294,9 @@ pub fn search_items(
                 is_running: false,
                 is_directory: false,
                 keyword,
+                action_key: None,
+                icon: None,
+                confirmation: None,
                 match_indices,
                 score: base_score + frecency_bonus + query_pick_bonus,
             },
@@ -311,6 +381,9 @@ pub fn rank_file_results(
             is_running: false,
             is_directory: file.is_directory,
             keyword: None,
+            action_key: None,
+            icon: None,
+            confirmation: None,
             match_indices,
             score: base_score + frecency_bonus + query_pick_bonus - depth_penalty,
         });
@@ -324,6 +397,36 @@ pub fn rank_file_results(
     });
     ranked.truncate(limit);
     ranked
+}
+
+/// Returns true if every whitespace-separated query token matches a word prefix in `target`
+/// (case-insensitive), or the full trimmed query is a prefix of `target` or any word in `target`.
+fn has_word_prefix_match(query: &str, target: &str) -> bool {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.is_empty() {
+        return false;
+    }
+    let t_lower = target.to_lowercase();
+    if t_lower.starts_with(&q_lower) {
+        return true;
+    }
+
+    let target_words: Vec<&str> = t_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if target_words.is_empty() {
+        return false;
+    }
+
+    let query_tokens: Vec<&str> = q_lower.split_whitespace().collect();
+    if query_tokens.is_empty() {
+        return false;
+    }
+
+    query_tokens
+        .iter()
+        .all(|tok| target_words.iter().any(|word| word.starts_with(tok)))
 }
 
 fn activation_recency_bonus(activated_at: i64, now_secs: i64) -> i64 {
@@ -364,6 +467,7 @@ fn query_pick_bonus_for(query_score: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::ActionRegistry;
     use crate::snippets::{Snippet, index_snippets};
 
     fn sample_apps() -> Vec<AppEntry> {
@@ -411,15 +515,29 @@ mod tests {
     fn empty_query_prioritizes_frecency_and_running_apps() {
         let apps = sample_apps();
         let snippets = sample_snippets();
+        let actions = ActionRegistry::builtin();
         let mut frecency = FrecencyStore::default();
         let activations = HashMap::new();
         let now = 1_700_000_000;
         frecency.record_at("com.apple.Safari", now);
         frecency.record_at("com.apple.Safari", now);
+        frecency.record_at("system:sleep", now);
 
-        let results = search_items("", &apps, &snippets, &frecency, &activations, None, now, 8);
+        let results = search_items(
+            "",
+            &apps,
+            &snippets,
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
         assert_eq!(results[0].title, "Safari");
         assert_eq!(results[1].title, "Terminal");
+        // System actions never appear on an empty query for safety.
+        assert!(results.iter().all(|r| r.kind != ItemKind::SystemAction));
         assert_eq!(results.len(), 3);
     }
 
@@ -432,10 +550,10 @@ mod tests {
         activations.insert("com.apple.Terminal".to_string(), now - 5);
         activations.insert("com.microsoft.VSCode".to_string(), now - 20);
 
-        // Terminal is currently frontmost -> demoted so VS Code (previous app) sits at #1.
         let results = search_items(
             "",
             &apps,
+            &[],
             &[],
             &frecency,
             &activations,
@@ -446,10 +564,10 @@ mod tests {
         assert_eq!(results[0].title, "Visual Studio Code");
         assert_eq!(results.last().unwrap().title, "Terminal");
 
-        // When typing an explicit query, frontmost app is NOT demoted.
         let explicit = search_items(
             "term",
             &apps,
+            &[],
             &[],
             &frecency,
             &activations,
@@ -482,15 +600,13 @@ mod tests {
         let activations = HashMap::new();
         let now = 1_700_000_000;
 
-        // User picks Calendar twice for "c".
         frecency.record_with_query_at("app:calendar", Some("c"), now);
         frecency.record_with_query_at("app:calendar", Some("c"), now);
 
-        let for_c = search_items("c", &apps, &[], &frecency, &activations, None, now, 8);
+        let for_c = search_items("c", &apps, &[], &[], &frecency, &activations, None, now, 8);
         assert_eq!(for_c[0].title, "Calendar");
 
-        // Typing "ch" still cleanly resolves to Chrome.
-        let for_ch = search_items("ch", &apps, &[], &frecency, &activations, None, now, 8);
+        let for_ch = search_items("ch", &apps, &[], &[], &frecency, &activations, None, now, 8);
         assert_eq!(for_ch[0].title, "Chrome");
     }
 
@@ -498,6 +614,7 @@ mod tests {
     fn semicolon_filters_to_snippets_only() {
         let apps = sample_apps();
         let snippets = sample_snippets();
+        let actions = ActionRegistry::builtin();
         let frecency = FrecencyStore::default();
         let activations = HashMap::new();
 
@@ -505,6 +622,7 @@ mod tests {
             ";",
             &apps,
             &snippets,
+            actions.actions(),
             &frecency,
             &activations,
             None,
@@ -518,6 +636,7 @@ mod tests {
             ";tod",
             &apps,
             &snippets,
+            actions.actions(),
             &frecency,
             &activations,
             None,
@@ -549,6 +668,7 @@ mod tests {
             "terminal",
             &apps,
             &snippets,
+            &[],
             &frecency,
             &activations,
             None,
@@ -585,7 +705,7 @@ mod tests {
             frecency.record_at("com.apple.Notes", now - day * 86_400);
         }
 
-        let results = search_items("te", &apps, &[], &frecency, &activations, None, now, 8);
+        let results = search_items("te", &apps, &[], &[], &frecency, &activations, None, now, 8);
         assert_eq!(results[0].title, "Terminal");
         assert_eq!(results[1].title, "Notes");
     }
@@ -601,6 +721,7 @@ mod tests {
             "code",
             &apps,
             &snippets,
+            &[],
             &frecency,
             &activations,
             None,
@@ -608,6 +729,169 @@ mod tests {
             8,
         );
         assert_eq!(results[0].title, "Visual Studio Code");
+    }
+
+    #[test]
+    fn searches_system_actions_by_title_and_keywords_with_confirmation_metadata() {
+        let apps = sample_apps();
+        let actions = ActionRegistry::builtin();
+        let frecency = FrecencyStore::default();
+        let activations = HashMap::new();
+        let now = 1_700_000_000;
+
+        let trash = search_items(
+            "empty trash",
+            &apps,
+            &[],
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
+        assert_eq!(trash[0].kind, ItemKind::SystemAction);
+        assert_eq!(trash[0].action_key.as_deref(), Some("empty_trash"));
+        assert!(trash[0].confirmation.is_none());
+
+        let sleep = search_items(
+            "suspend",
+            &apps,
+            &[],
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
+        assert_eq!(sleep[0].kind, ItemKind::SystemAction);
+        assert_eq!(sleep[0].action_key.as_deref(), Some("sleep"));
+        assert!(sleep[0].confirmation.is_none());
+
+        let close_all = search_items(
+            "quit all",
+            &apps,
+            &[],
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
+        assert_eq!(close_all[0].kind, ItemKind::SystemAction);
+        assert_eq!(close_all[0].action_key.as_deref(), Some("close_all_apps"));
+        assert!(close_all[0].confirmation.is_some());
+    }
+
+    #[test]
+    fn short_and_loose_queries_do_not_trigger_system_actions_or_outrank_apps() {
+        let apps = vec![
+            AppEntry {
+                id: "app:clock".into(),
+                name: "Clock".into(),
+                path: "/System/Applications/Clock.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+            AppEntry {
+                id: "app:docker".into(),
+                name: "Docker".into(),
+                path: "/Applications/Docker.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+            AppEntry {
+                id: "app:powerpoint".into(),
+                name: "Microsoft PowerPoint".into(),
+                path: "/Applications/Microsoft PowerPoint.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+            AppEntry {
+                id: "app:windows".into(),
+                name: "Windows App".into(),
+                path: "/Applications/Windows App.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+        ];
+        let actions = ActionRegistry::builtin();
+        let mut frecency = FrecencyStore::default();
+        let activations = HashMap::new();
+        let now = 1_700_000_000;
+
+        // Even after heavy use, short queries must never match system actions.
+        for _ in 0..5 {
+            frecency.record_at("system:empty_trash", now);
+            frecency.record_at("system:sleep", now);
+            frecency.record_at("system:close_all_apps", now);
+        }
+
+        for short_query in ["e", "em", "c", "cl", "d", "t", "tr", "bi", "de"] {
+            let res = search_items(
+                short_query,
+                &apps,
+                &[],
+                actions.actions(),
+                &frecency,
+                &activations,
+                None,
+                now,
+                8,
+            );
+            assert!(
+                res.iter().all(|r| r.kind != ItemKind::SystemAction),
+                "short query '{short_query}' unexpectedly matched a system action: {res:?}"
+            );
+        }
+
+        // Loose non-word-prefix queries must not match Close All Applications (leaves file fallback free).
+        for loose_query in ["clean", "colla"] {
+            let res = search_items(
+                loose_query,
+                &apps,
+                &[],
+                actions.actions(),
+                &frecency,
+                &activations,
+                None,
+                now,
+                8,
+            );
+            assert!(
+                res.iter().all(|r| r.kind != ItemKind::SystemAction),
+                "loose query '{loose_query}' unexpectedly matched a system action"
+            );
+        }
+
+        // Generic app queries must resolve to real apps, not actions.
+        let win = search_items(
+            "windows",
+            &apps,
+            &[],
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
+        assert_eq!(win[0].title, "Windows App");
+
+        let pwr = search_items(
+            "power",
+            &apps,
+            &[],
+            actions.actions(),
+            &frecency,
+            &activations,
+            None,
+            now,
+            8,
+        );
+        assert_eq!(pwr[0].title, "Microsoft PowerPoint");
     }
 
     #[test]

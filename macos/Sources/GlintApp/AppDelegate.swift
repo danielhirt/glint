@@ -5,6 +5,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let core = CoreBridge()
     private let discovery = AppDiscovery()
     private let fileSearch = FileSearch()
+    private let systemActions = SystemActionExecutor.makeDefault()
     private let hotkeyManager = HotkeyManager()
     private let pasteService = PasteService()
     private let panelController = LauncherPanelController()
@@ -12,6 +13,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var activeHotkey: HotkeySpec?
     private var hotkeyWarning: String?
+    private var pendingActionError: String?
     private var currentFallbackMode: FallbackMode = .files
     private var currentMaxResults: Int = 8
     private var previousApp: NSRunningApplication?
@@ -30,6 +32,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupSignalHandlers()
         observeAppActivations()
         wirePanelCallbacks()
+        core.setSupportedActions(systemActions.registeredActionKeys)
 
         let snapshot = core.configSnapshot()
         applySnapshot(snapshot, forceAppRescan: true)
@@ -138,6 +141,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let name = self.core.getSnippet(id: snippetID)?.name ?? "snippet"
             self.requestDeleteSnippet(id: snippetID, name: name, fromEditor: true)
+        }
+
+        panelController.onConfirmAction = { [weak self] result in
+            self?.runSystemAction(result)
         }
 
         panelController.onDismissed = { [weak self] in
@@ -254,7 +261,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let initial = core.search("")
         panelController.show(initialResults: initial)
 
-        if let warning = combinedWarning(coreWarning: report.warning ?? snapshot.warning) {
+        if let actionError = pendingActionError {
+            pendingActionError = nil
+            panelController.showTransientStatus(actionError, duration: 4.5)
+        } else if let warning = combinedWarning(coreWarning: report.warning ?? snapshot.warning) {
             panelController.showTransientStatus("Warning: \(warning)", duration: 4.5)
         }
     }
@@ -439,6 +449,71 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             core.recordUse(id: result.id, query: query)
             panelController.hide()
             discovery.openFile(path: path)
+
+        case .systemAction:
+            if let confirmation = result.confirmation {
+                panelController.showActionConfirmation(for: result, confirmation: confirmation)
+            } else {
+                runSystemAction(result)
+            }
+        }
+    }
+
+    private func runSystemAction(_ result: SearchResult) {
+        guard let actionKey = result.actionKey else { return }
+
+        if systemActions.isRunning(actionKey: actionKey) {
+            panelController.showTransientStatus("\(result.title) is already running…", duration: 2.0)
+            return
+        }
+
+        core.recordUse(id: result.id, query: panelController.currentQuery)
+
+        let hideBeforeRun = systemActions.hidesPanelBeforeRun(actionKey: actionKey)
+        if hideBeforeRun {
+            panelController.hide()
+        } else {
+            panelController.showTransientStatus("Running \(result.title)…", duration: nil)
+        }
+
+        let launchSessionToken = panelController.sessionToken
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.systemActions.execute(actionKey: actionKey)
+            let stillOnSamePanelSession = !hideBeforeRun
+                && self.panelController.isVisible
+                && self.panelController.sessionToken == launchSessionToken
+
+            switch outcome {
+            case .succeeded(let message):
+                if stillOnSamePanelSession {
+                    self.panelController.showTransientStatus(message, duration: 2.0)
+                    self.panelController.hideAfter(delay: 0.8)
+                }
+
+            case .cancelled(let message):
+                if stillOnSamePanelSession {
+                    self.panelController.showTransientStatus(message, duration: 2.2)
+                }
+
+            case .alreadyRunning:
+                if stillOnSamePanelSession {
+                    self.panelController.showTransientStatus(
+                        "\(result.title) is already running…",
+                        duration: 2.0
+                    )
+                }
+
+            case .failed(let error):
+                fputs("Glint: \(error)\n", stderr)
+                if stillOnSamePanelSession {
+                    self.panelController.showTransientStatus(error, duration: 4.5)
+                } else {
+                    // Surface the failure next time the user opens Glint so errors are never silent.
+                    self.pendingActionError = error
+                }
+            }
         }
     }
 
@@ -458,6 +533,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             pasteService.copyToClipboard(expanded)
             panelController.showTransientStatus("Copied to clipboard", duration: 1.5)
             panelController.hideAfter(delay: 0.35)
+
+        case .systemAction:
+            break
         }
     }
 

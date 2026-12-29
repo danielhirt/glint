@@ -110,6 +110,41 @@ pub unsafe extern "C" fn glint_engine_set_apps_json(
     }
 }
 
+/// Restricts searchable system actions to the keys supported by the host platform.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `keys_json` must be null or a valid NUL-terminated UTF-8 string containing a JSON string array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_set_supported_actions_json(
+    engine: *mut GlintEngine,
+    keys_json: *const c_char,
+) {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return;
+    };
+    let Some(raw) = (unsafe { c_str_to_str(keys_json) }) else {
+        return;
+    };
+    if let Ok(keys) = serde_json::from_str::<Vec<String>>(raw) {
+        engine.inner.set_supported_action_keys(keys);
+    }
+}
+
+/// Returns a JSON array of all built-in system action keys registered in `glint-core`.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_builtin_action_keys_json(
+    engine: *const GlintEngine,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    json_to_c_string(&engine.inner.builtin_action_keys())
+}
+
 /// Records an OS-wide application activation timestamp for empty-query suggestions.
 ///
 /// # Safety
