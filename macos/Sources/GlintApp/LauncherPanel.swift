@@ -64,17 +64,148 @@ private final class NonActivatingPanel: NSPanel {
     }
 }
 
+private final class SurfaceEffectView: NSVisualEffectView {
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
+}
+
+private final class TintedView: NSView {
+    var fillProvider: ((NSAppearance) -> NSColor)? {
+        didSet { updateFill() }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateFill()
+    }
+
+    func updateFill() {
+        guard let fillProvider else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fillProvider(effectiveAppearance).cgColor
+        }
+    }
+}
+
+private final class KeycapView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    init(symbol: String) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.stringValue = symbol
+        label.font = .systemFont(ofSize: 10.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 19),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -0.5),
+        ])
+        refreshColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.09 : 0.06).cgColor
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
+        }
+    }
+}
+
+private final class ActionHintView: NSStackView {
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let keycapsStack = NSStackView()
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 6
+
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
+
+        keycapsStack.orientation = .horizontal
+        keycapsStack.alignment = .centerY
+        keycapsStack.spacing = 3
+
+        addArrangedSubview(titleLabel)
+        addArrangedSubview(keycapsStack)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(title: String, keys: [String]) {
+        titleLabel.stringValue = title
+        for view in keycapsStack.arrangedSubviews {
+            keycapsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for key in keys {
+            keycapsStack.addArrangedSubview(KeycapView(symbol: key))
+        }
+    }
+}
+
 private final class NonFocusStealingTableView: NSTableView {
     override var acceptsFirstResponder: Bool { false }
 }
 
 private final class RoundedSelectionRowView: NSTableRowView {
+    override var isEmphasized: Bool {
+        get { true }
+        set {}
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
-        let insetRect = bounds.insetBy(dx: 8, dy: 2)
+        let insetRect = bounds.insetBy(dx: 8, dy: 1)
         let path = NSBezierPath(roundedRect: insetRect, xRadius: 8, yRadius: 8)
-        NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        NSColor.labelColor.withAlphaComponent(isDark ? 0.115 : 0.08).setFill()
         path.fill()
+
+        NSColor.labelColor.withAlphaComponent(isDark ? 0.08 : 0.06).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
     }
 }
 
@@ -85,8 +216,9 @@ private final class ResultRowCellView: NSTableCellView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let trailingStack = NSStackView()
     private let runningDot = NSView()
+    private let keywordPillContainer = NSView()
+    private let keywordPillLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
-    private let keywordPill = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -101,6 +233,7 @@ private final class ResultRowCellView: NSTableCellView {
         iconContainer.translatesAutoresizingMaskIntoConstraints = false
         iconContainer.wantsLayer = true
         iconContainer.layer?.cornerRadius = 6
+        iconContainer.layer?.cornerCurve = .continuous
 
         iconImageView.translatesAutoresizingMaskIntoConstraints = false
         iconImageView.imageScaling = .scaleProportionallyUpOrDown
@@ -109,43 +242,47 @@ private final class ResultRowCellView: NSTableCellView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.font = .systemFont(ofSize: 11.5)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        subtitleLabel.textColor = .tertiaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
         subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let textStack = NSStackView(views: [titleLabel, subtitleLabel])
         textStack.translatesAutoresizingMaskIntoConstraints = false
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1
+        textStack.orientation = .horizontal
+        textStack.alignment = .firstBaseline
+        textStack.spacing = 8
 
         runningDot.translatesAutoresizingMaskIntoConstraints = false
         runningDot.wantsLayer = true
-        runningDot.layer?.cornerRadius = 3
-        runningDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        runningDot.layer?.cornerRadius = 2.5
 
-        keywordPill.translatesAutoresizingMaskIntoConstraints = false
-        keywordPill.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        keywordPill.textColor = .secondaryLabelColor
-        keywordPill.wantsLayer = true
-        keywordPill.layer?.cornerRadius = 4
-        keywordPill.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+        keywordPillContainer.translatesAutoresizingMaskIntoConstraints = false
+        keywordPillContainer.wantsLayer = true
+        keywordPillContainer.layer?.cornerRadius = 5
+        keywordPillContainer.layer?.cornerCurve = .continuous
+
+        keywordPillLabel.translatesAutoresizingMaskIntoConstraints = false
+        keywordPillLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        keywordPillLabel.textColor = .secondaryLabelColor
+        keywordPillContainer.addSubview(keywordPillLabel)
 
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        badgeLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
         badgeLabel.textColor = .tertiaryLabelColor
 
         trailingStack.translatesAutoresizingMaskIntoConstraints = false
         trailingStack.orientation = .horizontal
         trailingStack.alignment = .centerY
-        trailingStack.spacing = 6
+        trailingStack.spacing = 7
         trailingStack.addArrangedSubview(runningDot)
-        trailingStack.addArrangedSubview(keywordPill)
+        trailingStack.addArrangedSubview(keywordPillContainer)
         trailingStack.addArrangedSubview(badgeLabel)
         trailingStack.setContentHuggingPriority(.required, for: .horizontal)
         trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -155,24 +292,29 @@ private final class ResultRowCellView: NSTableCellView {
         addSubview(trailingStack)
 
         NSLayoutConstraint.activate([
-            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconContainer.widthAnchor.constraint(equalToConstant: 28),
-            iconContainer.heightAnchor.constraint(equalToConstant: 28),
+            iconContainer.widthAnchor.constraint(equalToConstant: 22),
+            iconContainer.heightAnchor.constraint(equalToConstant: 22),
 
             iconImageView.centerXAnchor.constraint(equalTo: iconContainer.centerXAnchor),
             iconImageView.centerYAnchor.constraint(equalTo: iconContainer.centerYAnchor),
-            iconImageView.widthAnchor.constraint(equalToConstant: 26),
-            iconImageView.heightAnchor.constraint(equalToConstant: 26),
+            iconImageView.widthAnchor.constraint(equalToConstant: 21),
+            iconImageView.heightAnchor.constraint(equalToConstant: 21),
 
-            runningDot.widthAnchor.constraint(equalToConstant: 6),
-            runningDot.heightAnchor.constraint(equalToConstant: 6),
+            runningDot.widthAnchor.constraint(equalToConstant: 5),
+            runningDot.heightAnchor.constraint(equalToConstant: 5),
 
-            textStack.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 12),
+            keywordPillLabel.leadingAnchor.constraint(equalTo: keywordPillContainer.leadingAnchor, constant: 5),
+            keywordPillLabel.trailingAnchor.constraint(equalTo: keywordPillContainer.trailingAnchor, constant: -5),
+            keywordPillLabel.topAnchor.constraint(equalTo: keywordPillContainer.topAnchor, constant: 2),
+            keywordPillLabel.bottomAnchor.constraint(equalTo: keywordPillContainer.bottomAnchor, constant: -2),
+
+            textStack.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 10),
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -12),
 
-            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
             trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -183,6 +325,11 @@ private final class ResultRowCellView: NSTableCellView {
             indices: result.matchIndices
         )
 
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            runningDot.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.9).cgColor
+            keywordPillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.075).cgColor
+        }
+
         switch result.kind {
         case .app:
             iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
@@ -190,26 +337,28 @@ private final class ResultRowCellView: NSTableCellView {
             iconImageView.contentTintColor = nil
             subtitleLabel.isHidden = true
             runningDot.isHidden = !result.isRunning
-            keywordPill.isHidden = true
-            badgeLabel.stringValue = result.isRunning ? "Running" : "App"
+            keywordPillContainer.isHidden = true
+            badgeLabel.stringValue = result.isRunning ? "Running" : "Application"
             badgeLabel.isHidden = false
 
         case .snippet:
-            iconContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                iconContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            }
             let symbol = NSImage(
                 systemSymbolName: "text.quote",
                 accessibilityDescription: "Snippet"
-            )
+            )?.withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
             iconImageView.image = symbol
-            iconImageView.contentTintColor = .controlAccentColor
+            iconImageView.contentTintColor = .secondaryLabelColor
             subtitleLabel.stringValue = result.subtitle
             subtitleLabel.isHidden = result.subtitle.isEmpty
             runningDot.isHidden = true
             if let kw = result.keyword, !kw.isEmpty {
-                keywordPill.stringValue = " \(kw) "
-                keywordPill.isHidden = false
+                keywordPillLabel.stringValue = kw
+                keywordPillContainer.isHidden = false
             } else {
-                keywordPill.isHidden = true
+                keywordPillContainer.isHidden = true
             }
             badgeLabel.stringValue = "Snippet"
             badgeLabel.isHidden = false
@@ -221,7 +370,7 @@ private final class ResultRowCellView: NSTableCellView {
             subtitleLabel.stringValue = result.subtitle
             subtitleLabel.isHidden = result.subtitle.isEmpty
             runningDot.isHidden = true
-            keywordPill.isHidden = true
+            keywordPillContainer.isHidden = true
             badgeLabel.stringValue = result.isDirectory ? "Folder" : "File"
             badgeLabel.isHidden = false
         }
@@ -230,17 +379,22 @@ private final class ResultRowCellView: NSTableCellView {
     /// Highlights Unicode scalar indices returned by `glint-core`, using `unicodeScalars`
     /// so combining marks (NFD) stay aligned with UTF-16 NSRange offsets.
     private func highlightedTitle(_ title: String, indices: [Int]) -> NSAttributedString {
-        let baseFont = NSFont.systemFont(ofSize: 14, weight: .regular)
-        let matchFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        let hasMatches = !indices.isEmpty
+        let baseFont = NSFont.systemFont(ofSize: 13.5, weight: hasMatches ? .regular : .medium)
+        let matchFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        let baseColor = hasMatches
+            ? NSColor.labelColor.withAlphaComponent(0.72)
+            : NSColor.labelColor
+
         let attributed = NSMutableAttributedString(
             string: title,
             attributes: [
                 .font: baseFont,
-                .foregroundColor: NSColor.labelColor,
+                .foregroundColor: baseColor,
             ]
         )
 
-        guard !indices.isEmpty else { return attributed }
+        guard hasMatches else { return attributed }
         let indexSet = Set(indices)
         var utf16Offset = 0
         for (scalarIdx, scalar) in title.unicodeScalars.enumerated() {
@@ -249,7 +403,7 @@ private final class ResultRowCellView: NSTableCellView {
                 attributed.addAttributes(
                     [
                         .font: matchFont,
-                        .foregroundColor: NSColor.controlAccentColor,
+                        .foregroundColor: NSColor.labelColor,
                     ],
                     range: NSRange(location: utf16Offset, length: len)
                 )
@@ -275,19 +429,22 @@ final class LauncherPanelController: NSObject,
     var iconProvider: ((String) -> NSImage)?
 
     private let panel: NonActivatingPanel
-    private let visualEffect = NSVisualEffectView()
+    private let visualEffect = SurfaceEffectView()
     private let searchIcon = NSImageView()
     private let searchField = NSTextField()
-    private let modePill = NSTextField(labelWithString: "Snippets")
-    private let topDivider = NSView()
+    private let modePillContainer = NSView()
+    private let modePillLabel = NSTextField(labelWithString: "Snippets")
     private let sectionHeaderContainer = NSView()
     private let sectionHeaderLabel = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let tableView = NonFocusStealingTableView()
     private let emptyLabel = NSTextField(labelWithString: "No matching apps, snippets, or files")
-    private let bottomDivider = NSView()
+    private let footer = TintedView()
+    private let footerMark = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "")
-    private let shortcutsLabel = NSTextField(labelWithString: "; Snippets   esc Close")
+    private let actionsStack = NSStackView()
+    private let primaryHint = ActionHintView()
+    private let secondaryHint = ActionHintView()
 
     private var sectionHeaderHeightConstraint: NSLayoutConstraint!
     private var scrollHeightConstraint: NSLayoutConstraint!
@@ -299,10 +456,10 @@ final class LauncherPanelController: NSObject,
     private var transientStatusResetWorkItem: DispatchWorkItem?
     private var pendingHideWorkItem: DispatchWorkItem?
 
-    private let searchBarHeight: CGFloat = 54
-    private let sectionBarHeight: CGFloat = 24
-    private let rowHeight: CGFloat = 44
-    private let footerHeight: CGFloat = 28
+    private let searchBarHeight: CGFloat = 52
+    private let sectionBarHeight: CGFloat = 22
+    private let rowHeight: CGFloat = 38
+    private let footerHeight: CGFloat = 34
 
     var isVisible: Bool {
         panel.isVisible
@@ -322,6 +479,7 @@ final class LauncherPanelController: NSObject,
         super.init()
         setupPanel()
         setupContent()
+        refreshSurfaceColors()
     }
 
     private func setupPanel() {
@@ -351,10 +509,13 @@ final class LauncherPanelController: NSObject,
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 14
+        visualEffect.layer?.cornerRadius = 16
+        visualEffect.layer?.cornerCurve = .continuous
         visualEffect.layer?.masksToBounds = true
-        visualEffect.layer?.borderWidth = 1
-        visualEffect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        visualEffect.layer?.borderWidth = 0.75
+        visualEffect.onAppearanceChanged = { [weak self] in
+            self?.refreshSurfaceColors()
+        }
 
         panel.contentView = visualEffect
 
@@ -365,35 +526,39 @@ final class LauncherPanelController: NSObject,
         searchIcon.image = NSImage(
             systemSymbolName: "magnifyingglass",
             accessibilityDescription: "Search"
-        )
-        searchIcon.contentTintColor = .secondaryLabelColor
-        searchIcon.symbolConfiguration = .init(pointSize: 17, weight: .medium)
+        )?.withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
+        searchIcon.contentTintColor = .tertiaryLabelColor
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.isBordered = false
         searchField.isBezeled = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 20, weight: .regular)
-        searchField.placeholderString = "Search apps, snippets, or files…"
+        searchField.font = .systemFont(ofSize: 18, weight: .regular)
+        searchField.textColor = .labelColor
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: "Search apps, snippets, or files…",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 18, weight: .regular),
+                .foregroundColor: NSColor.placeholderTextColor,
+            ]
+        )
         searchField.delegate = self
 
-        modePill.translatesAutoresizingMaskIntoConstraints = false
-        modePill.font = .systemFont(ofSize: 11, weight: .semibold)
-        modePill.textColor = .controlAccentColor
-        modePill.alignment = .center
-        modePill.wantsLayer = true
-        modePill.layer?.cornerRadius = 5
-        modePill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.15).cgColor
-        modePill.isHidden = true
+        modePillContainer.translatesAutoresizingMaskIntoConstraints = false
+        modePillContainer.wantsLayer = true
+        modePillContainer.layer?.cornerRadius = 6
+        modePillContainer.layer?.cornerCurve = .continuous
+        modePillContainer.isHidden = true
+
+        modePillLabel.translatesAutoresizingMaskIntoConstraints = false
+        modePillLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        modePillLabel.textColor = .secondaryLabelColor
+        modePillContainer.addSubview(modePillLabel)
 
         searchHeader.addSubview(searchIcon)
         searchHeader.addSubview(searchField)
-        searchHeader.addSubview(modePill)
-
-        topDivider.translatesAutoresizingMaskIntoConstraints = false
-        topDivider.wantsLayer = true
-        topDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.3).cgColor
+        searchHeader.addSubview(modePillContainer)
 
         sectionHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
         sectionHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -421,40 +586,51 @@ final class LauncherPanelController: NSObject,
         scrollView.autohidesScrollers = true
         scrollView.hasHorizontalScroller = false
         scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: 6, right: 0)
 
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.font = .systemFont(ofSize: 13, weight: .regular)
         emptyLabel.textColor = .tertiaryLabelColor
         emptyLabel.alignment = .center
         emptyLabel.isHidden = true
 
-        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-        bottomDivider.wantsLayer = true
-        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.25).cgColor
-
-        let footer = NSView()
         footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.fillProvider = { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor.labelColor.withAlphaComponent(isDark ? 0.045 : 0.035)
+        }
+
+        footerMark.translatesAutoresizingMaskIntoConstraints = false
+        footerMark.image = NSImage(
+            systemSymbolName: "sparkle",
+            accessibilityDescription: "Glint"
+        )?.withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        footerMark.contentTintColor = .tertiaryLabelColor
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .systemFont(ofSize: 11.5)
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        statusLabel.textColor = .tertiaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        shortcutsLabel.translatesAutoresizingMaskIntoConstraints = false
-        shortcutsLabel.font = .systemFont(ofSize: 11.5)
-        shortcutsLabel.textColor = .tertiaryLabelColor
-        shortcutsLabel.setContentHuggingPriority(.required, for: .horizontal)
-        shortcutsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 14
+        actionsStack.addArrangedSubview(primaryHint)
+        actionsStack.addArrangedSubview(secondaryHint)
+        actionsStack.setContentHuggingPriority(.required, for: .horizontal)
+        actionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        footer.addSubview(footerMark)
         footer.addSubview(statusLabel)
-        footer.addSubview(shortcutsLabel)
+        footer.addSubview(actionsStack)
 
         visualEffect.addSubview(searchHeader)
-        visualEffect.addSubview(topDivider)
         visualEffect.addSubview(sectionHeaderContainer)
         visualEffect.addSubview(scrollView)
         visualEffect.addSubview(emptyLabel)
-        visualEffect.addSubview(bottomDivider)
         visualEffect.addSubview(footer)
 
         sectionHeaderHeightConstraint = sectionHeaderContainer.heightAnchor.constraint(equalToConstant: 0)
@@ -468,30 +644,28 @@ final class LauncherPanelController: NSObject,
 
             searchIcon.leadingAnchor.constraint(equalTo: searchHeader.leadingAnchor, constant: 18),
             searchIcon.centerYAnchor.constraint(equalTo: searchHeader.centerYAnchor),
-            searchIcon.widthAnchor.constraint(equalToConstant: 20),
-            searchIcon.heightAnchor.constraint(equalToConstant: 20),
+            searchIcon.widthAnchor.constraint(equalToConstant: 18),
+            searchIcon.heightAnchor.constraint(equalToConstant: 18),
 
-            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 12),
+            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
             searchField.centerYAnchor.constraint(equalTo: searchHeader.centerYAnchor),
-            searchField.trailingAnchor.constraint(equalTo: modePill.leadingAnchor, constant: -10),
+            searchField.trailingAnchor.constraint(equalTo: modePillContainer.leadingAnchor, constant: -10),
 
-            modePill.trailingAnchor.constraint(equalTo: searchHeader.trailingAnchor, constant: -16),
-            modePill.centerYAnchor.constraint(equalTo: searchHeader.centerYAnchor),
-            modePill.widthAnchor.constraint(equalToConstant: 64),
-            modePill.heightAnchor.constraint(equalToConstant: 20),
+            modePillLabel.leadingAnchor.constraint(equalTo: modePillContainer.leadingAnchor, constant: 7),
+            modePillLabel.trailingAnchor.constraint(equalTo: modePillContainer.trailingAnchor, constant: -7),
+            modePillLabel.topAnchor.constraint(equalTo: modePillContainer.topAnchor, constant: 3),
+            modePillLabel.bottomAnchor.constraint(equalTo: modePillContainer.bottomAnchor, constant: -3),
 
-            topDivider.topAnchor.constraint(equalTo: searchHeader.bottomAnchor),
-            topDivider.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
-            topDivider.heightAnchor.constraint(equalToConstant: 1),
+            modePillContainer.trailingAnchor.constraint(equalTo: searchHeader.trailingAnchor, constant: -16),
+            modePillContainer.centerYAnchor.constraint(equalTo: searchHeader.centerYAnchor),
 
-            sectionHeaderContainer.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            sectionHeaderContainer.topAnchor.constraint(equalTo: searchHeader.bottomAnchor),
             sectionHeaderContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             sectionHeaderContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             sectionHeaderHeightConstraint,
 
-            sectionHeaderLabel.leadingAnchor.constraint(equalTo: sectionHeaderContainer.leadingAnchor, constant: 16),
-            sectionHeaderLabel.bottomAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor, constant: -2),
+            sectionHeaderLabel.leadingAnchor.constraint(equalTo: sectionHeaderContainer.leadingAnchor, constant: 18),
+            sectionHeaderLabel.bottomAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor, constant: -3),
 
             scrollView.topAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
@@ -499,26 +673,37 @@ final class LauncherPanelController: NSObject,
             scrollHeightConstraint,
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor, constant: -2),
 
-            bottomDivider.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
-            bottomDivider.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            bottomDivider.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
-            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
-
-            footer.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor),
+            footer.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
             footer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
             footer.heightAnchor.constraint(equalToConstant: footerHeight),
 
-            statusLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
-            statusLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: shortcutsLabel.leadingAnchor, constant: -12),
+            footerMark.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
+            footerMark.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            footerMark.widthAnchor.constraint(equalToConstant: 14),
+            footerMark.heightAnchor.constraint(equalToConstant: 14),
 
-            shortcutsLabel.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
-            shortcutsLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            statusLabel.leadingAnchor.constraint(equalTo: footerMark.trailingAnchor, constant: 7),
+            statusLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionsStack.leadingAnchor, constant: -12),
+
+            actionsStack.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -14),
+            actionsStack.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
         ])
+    }
+
+    private func refreshSurfaceColors() {
+        visualEffect.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = visualEffect.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            visualEffect.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.14)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+            modePillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
+        }
+        footer.updateFill()
     }
 
     func applyAppearance(_ appearance: AppearanceConfig) {
@@ -533,6 +718,7 @@ final class LauncherPanelController: NSObject,
         case .light:
             panel.appearance = NSAppearance(named: .aqua)
         }
+        refreshSurfaceColors()
 
         if isVisible {
             updatePanelFrame(reposition: false)
@@ -546,7 +732,7 @@ final class LauncherPanelController: NSObject,
         transientStatusResetWorkItem = nil
 
         searchField.stringValue = ""
-        modePill.isHidden = true
+        modePillContainer.isHidden = true
         isSearchingFiles = false
         updateResults(initialResults, sectionTitle: initialResults.isEmpty ? nil : "Suggestions")
         updatePanelFrame(reposition: true)
@@ -575,6 +761,7 @@ final class LauncherPanelController: NSObject,
 
     func showTransientStatus(_ message: String, duration: TimeInterval = 2.2) {
         transientStatusResetWorkItem?.cancel()
+        statusLabel.textColor = .secondaryLabelColor
         statusLabel.stringValue = message
         let work = DispatchWorkItem { [weak self] in
             self?.refreshDefaultFooterHint()
@@ -623,9 +810,9 @@ final class LauncherPanelController: NSObject,
         let activeSectionHeight: CGFloat = (sectionTitle != nil && !results.isEmpty) ? sectionBarHeight : 0
         sectionHeaderHeightConstraint.constant = activeSectionHeight
 
-        let chromeHeight = searchBarHeight + 1 + activeSectionHeight + 1 + footerHeight
+        let chromeHeight = searchBarHeight + activeSectionHeight + footerHeight
         let topAnchor = reposition
-            ? visibleFrame.maxY - (visibleFrame.height * 0.22)
+            ? visibleFrame.maxY - (visibleFrame.height * 0.21)
             : min(panel.frame.maxY, visibleFrame.maxY - 24)
         let availableBelowTop = max(rowHeight * 3, topAnchor - visibleFrame.minY - 24 - chromeHeight)
         let maxListHeight = min(availableBelowTop, visibleFrame.height * 0.72 - chromeHeight)
@@ -636,7 +823,7 @@ final class LauncherPanelController: NSObject,
         if visibleRows > 0 {
             desiredListHeight = CGFloat(visibleRows) * rowHeight + 8
         } else if queryNotEmpty {
-            desiredListHeight = 52
+            desiredListHeight = 50
         } else {
             desiredListHeight = 0
         }
@@ -661,6 +848,7 @@ final class LauncherPanelController: NSObject,
                 display: true
             )
         }
+        panel.invalidateShadow()
     }
 
     private func activeScreen() -> NSScreen {
@@ -687,23 +875,37 @@ final class LauncherPanelController: NSObject,
     }
 
     private func refreshDefaultFooterHint() {
+        statusLabel.textColor = .tertiaryLabelColor
         guard let item = selectedResult() else {
-            statusLabel.stringValue = isSearchingFiles
-                ? "Searching files…"
-                : "Type to search apps, files, or start with ; for snippets"
+            statusLabel.stringValue = isSearchingFiles ? "Searching files…" : "; for snippets"
+            primaryHint.isHidden = true
+            secondaryHint.isHidden = false
+            secondaryHint.configure(title: "Close", keys: ["esc"])
             return
         }
+
+        statusLabel.stringValue = "; for snippets"
+        primaryHint.isHidden = false
+        secondaryHint.isHidden = false
+
         switch item.kind {
         case .app:
-            statusLabel.stringValue = item.isRunning
-                ? "↵ Switch to app   ⌘↵ Reveal in Finder"
-                : "↵ Launch app   ⌘↵ Reveal in Finder"
+            primaryHint.configure(
+                title: item.isRunning ? "Switch to App" : "Open App",
+                keys: ["↵"]
+            )
+            secondaryHint.configure(title: "Reveal", keys: ["⌘", "↵"])
+
         case .snippet:
-            statusLabel.stringValue = "↵ Paste snippet   ⌘↵ Copy to clipboard"
+            primaryHint.configure(title: "Paste Snippet", keys: ["↵"])
+            secondaryHint.configure(title: "Copy", keys: ["⌘", "↵"])
+
         case .file:
-            statusLabel.stringValue = item.isDirectory
-                ? "↵ Open folder   ⌘↵ Reveal in Finder"
-                : "↵ Open file   ⌘↵ Reveal in Finder"
+            primaryHint.configure(
+                title: item.isDirectory ? "Open Folder" : "Open File",
+                keys: ["↵"]
+            )
+            secondaryHint.configure(title: "Reveal", keys: ["⌘", "↵"])
         }
     }
 
@@ -722,7 +924,7 @@ final class LauncherPanelController: NSObject,
 
     func controlTextDidChange(_ obj: Notification) {
         let query = searchField.stringValue
-        modePill.isHidden = !query.trimmingCharacters(in: .whitespaces).hasPrefix(";")
+        modePillContainer.isHidden = !query.trimmingCharacters(in: .whitespaces).hasPrefix(";")
         onQueryChanged?(query)
     }
 
