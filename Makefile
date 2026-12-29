@@ -28,8 +28,13 @@ app: build
 	codesign --force --deep --sign "$(CODESIGN_IDENTITY)" "$(APP_BUNDLE)"
 
 run: app
-	-pkill -x Glint 2>/dev/null
-	open "$(APP_BUNDLE)"
+	@if pkill -x Glint 2>/dev/null; then \
+		for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+			pgrep -x Glint >/dev/null 2>&1 || break; \
+			sleep 0.1; \
+		done; \
+	fi
+	open -n "$(APP_BUNDLE)"
 
 clean:
 	cargo clean
