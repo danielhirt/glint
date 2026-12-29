@@ -4,19 +4,20 @@ This file describes the repository layout, platform boundaries, and rules for ch
 
 ## Scope
 
-Keep Glint minimal and local-first. Stick to app launching, running-app switching, plain-file snippets, and clean local ergonomics. Don't add plugin systems, clipboard history, password management, telemetry, auto-registered Login Items, or extra macOS keychains.
+Keep Glint minimal and local-first. Stick to app launching, running-app switching with smart suggestions, plain-file snippets, fallback local file search, and clean local ergonomics. Don't add plugin systems, clipboard history, password management, telemetry, auto-registered Login Items, or extra macOS keychains.
 
 ## Architecture and platform boundaries
 
-- **`crates/glint-core`** owns all platform-agnostic logic: XDG path resolution, `config.toml` parsing, hotkey syntax parsing, `snippets.toml` loading and placeholder expansion, accent-insensitive fuzzy matching, frecency decay/persistence, and unified search ranking. Keep it free of OS-specific frameworks, hardcoded macOS paths, and UI assumptions so a future Linux frontend can import it directly.
+- **`crates/glint-core`** owns all platform-agnostic logic: XDG path resolution, `config.toml` parsing, hotkey syntax parsing, `snippets.toml` loading and placeholder expansion, accent-insensitive fuzzy matching, frecency and per-query decay/persistence, suggestion ranking (including activation recency and frontmost-app demotion), and fallback file ranking. Keep it free of OS-specific frameworks, hardcoded macOS paths, and UI assumptions so a future Linux frontend can import it directly.
 - **`crates/glint-ffi`** exposes a small C ABI (`crates/glint-ffi/include/glint_core.h`) as a static library (`libglint_ffi.a`). Keep FFI payloads simple and JSON-serialized so non-Rust hosts don't depend on fragile struct layouts.
 - **`macos/`** holds the Swift and AppKit shell (`Sources/GlintApp/` library + `Sources/Glint/main.swift` entrypoint + `Tests/GlintTests/`):
   - `CoreBridge.swift`: Swift wrapper over `CGlintCore`.
   - `HotkeyManager.swift`: Carbon `RegisterEventHotKey` registration.
-  - `AppDiscovery.swift`: `.app` bundle scanning, icon caching, running-app detection, and app launch/focus.
+  - `AppDiscovery.swift`: `.app` bundle scanning, icon caching, running-app detection, and app/file launch and reveal.
+  - `FileSearch.swift`: Debounced, cancellable `mdfind` and direct-path fallback file search.
   - `PasteService.swift`: Pasteboard writes, clipboard restoration, and lazy `AXIsProcessTrusted()` + `CGEvent` `Cmd+V` pasting.
-  - `LauncherPanel.swift`: Non-activating `NSPanel`, keyboard navigation, and result rendering.
-  - `AppDelegate.swift`: App lifecycle, reload-on-open checks, optional menu bar item, and action dispatch.
+  - `LauncherPanel.swift`: Non-activating `NSPanel`, contextual section headers, keyboard navigation, and result rendering.
+  - `AppDelegate.swift`: App lifecycle, `didActivateApplicationNotification` tracking, reload-on-open checks, optional menu bar item, and action dispatch.
 
 Put new logic in `glint-core` whenever it doesn't directly touch AppKit, Carbon, or OS APIs.
 

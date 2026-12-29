@@ -3,8 +3,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &["hotkey", "app_dirs", "snippets_path", "appearance"];
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "hotkey",
+    "app_dirs",
+    "snippets_path",
+    "appearance",
+    "fallback",
+];
 const ALLOWED_APPEARANCE_KEYS: &[&str] = &["width", "max_results", "theme", "show_menu_bar_icon"];
+const ALLOWED_FALLBACK_KEYS: &[&str] = &["mode", "search_dirs"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Paths {
@@ -85,6 +92,21 @@ pub enum Theme {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FallbackMode {
+    #[default]
+    Files,
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct FallbackConfig {
+    pub mode: FallbackMode,
+    pub search_dirs: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -120,6 +142,7 @@ pub struct Config {
     pub app_dirs: Option<Vec<String>>,
     pub snippets_path: Option<String>,
     pub appearance: AppearanceConfig,
+    pub fallback: FallbackConfig,
 }
 
 impl Default for Config {
@@ -129,6 +152,7 @@ impl Default for Config {
             app_dirs: None,
             snippets_path: None,
             appearance: AppearanceConfig::default(),
+            fallback: FallbackConfig::default(),
         }
     }
 }
@@ -196,6 +220,21 @@ impl Config {
             .collect()
     }
 
+    pub fn effective_file_search_dirs(&self, paths: &Paths) -> Vec<PathBuf> {
+        if let Some(dirs) = &self.fallback.search_dirs {
+            let resolved: Vec<PathBuf> = dirs
+                .iter()
+                .map(|entry| entry.trim())
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| paths.expand_path(entry))
+                .collect();
+            if !resolved.is_empty() {
+                return resolved;
+            }
+        }
+        paths.home_dir.clone().into_iter().collect()
+    }
+
     pub fn parsed_hotkey(&self) -> Result<HotkeySpec, String> {
         parse_hotkey(&self.hotkey)
     }
@@ -226,6 +265,18 @@ fn collect_unknown_key_warnings(value: &toml::Value) -> Vec<String> {
         unknown_app.sort_unstable();
         for key in unknown_app {
             warnings.push(format!("unknown config key 'appearance.{key}'"));
+        }
+    }
+
+    if let Some(fallback) = table.get("fallback").and_then(toml::Value::as_table) {
+        let mut unknown_fb: Vec<&str> = fallback
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !ALLOWED_FALLBACK_KEYS.contains(k))
+            .collect();
+        unknown_fb.sort_unstable();
+        for key in unknown_fb {
+            warnings.push(format!("unknown config key 'fallback.{key}'"));
         }
     }
 
@@ -387,6 +438,7 @@ mod tests {
         let dir = temp_dir("missing");
         let cfg = Config::load_from(&dir.join("config.toml")).unwrap();
         assert_eq!(cfg, Config::default());
+        assert_eq!(cfg.fallback.mode, FallbackMode::Files);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -404,6 +456,10 @@ snippets_path = "~/notes/snippets.toml"
 width = 9999
 max_results = 0
 theme = "dark"
+
+[fallback]
+mode = "files"
+search_dirs = ["~/Documents", "~/Downloads"]
 "#,
         )
         .unwrap();
@@ -416,6 +472,7 @@ theme = "dark"
         assert_eq!(cfg.appearance.max_results, 1);
         assert_eq!(cfg.appearance.theme, Theme::Dark);
         assert!(cfg.appearance.show_menu_bar_icon);
+        assert_eq!(cfg.fallback.mode, FallbackMode::Files);
 
         let paths = Paths::from_roots(
             dir.clone(),
@@ -425,6 +482,13 @@ theme = "dark"
         assert_eq!(
             cfg.resolved_snippets_path(&paths),
             PathBuf::from("/Users/alice/notes/snippets.toml")
+        );
+        assert_eq!(
+            cfg.effective_file_search_dirs(&paths),
+            vec![
+                PathBuf::from("/Users/alice/Documents"),
+                PathBuf::from("/Users/alice/Downloads"),
+            ]
         );
 
         let _ = fs::remove_dir_all(dir);
@@ -444,6 +508,10 @@ hotkye = "cmd+k"
 width = 720
 theme = "dark"
 typo = true
+
+[fallback]
+mode = "none"
+extra = 1
 "#,
         )
         .unwrap();
@@ -452,6 +520,7 @@ typo = true
         assert_eq!(loaded.config.hotkey, "alt+space");
         assert_eq!(loaded.config.appearance.width, 720);
         assert_eq!(loaded.config.appearance.theme, Theme::Dark);
+        assert_eq!(loaded.config.fallback.mode, FallbackMode::None);
         assert!(
             loaded
                 .warnings
@@ -463,6 +532,12 @@ typo = true
                 .warnings
                 .iter()
                 .any(|w| w.contains("unknown config key 'appearance.typo'"))
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown config key 'fallback.extra'"))
         );
         assert!(
             loaded

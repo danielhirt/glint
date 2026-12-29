@@ -213,6 +213,17 @@ private final class ResultRowCellView: NSTableCellView {
             }
             badgeLabel.stringValue = "Snippet"
             badgeLabel.isHidden = false
+
+        case .file:
+            iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+            iconImageView.image = icon
+            iconImageView.contentTintColor = nil
+            subtitleLabel.stringValue = result.subtitle
+            subtitleLabel.isHidden = result.subtitle.isEmpty
+            runningDot.isHidden = true
+            keywordPill.isHidden = true
+            badgeLabel.stringValue = result.isDirectory ? "Folder" : "File"
+            badgeLabel.isHidden = false
         }
     }
 
@@ -269,21 +280,27 @@ final class LauncherPanelController: NSObject,
     private let searchField = NSTextField()
     private let modePill = NSTextField(labelWithString: "Snippets")
     private let topDivider = NSView()
+    private let sectionHeaderContainer = NSView()
+    private let sectionHeaderLabel = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let tableView = NonFocusStealingTableView()
-    private let emptyLabel = NSTextField(labelWithString: "No matching apps or snippets")
+    private let emptyLabel = NSTextField(labelWithString: "No matching apps, snippets, or files")
     private let bottomDivider = NSView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let shortcutsLabel = NSTextField(labelWithString: "; Snippets   esc Close")
 
+    private var sectionHeaderHeightConstraint: NSLayoutConstraint!
     private var scrollHeightConstraint: NSLayoutConstraint!
     private var results: [SearchResult] = []
+    private var sectionTitle: String?
+    private var isSearchingFiles = false
     private var panelWidth: CGFloat = 640
     private var maxVisibleRows: Int = 8
     private var transientStatusResetWorkItem: DispatchWorkItem?
     private var pendingHideWorkItem: DispatchWorkItem?
 
     private let searchBarHeight: CGFloat = 54
+    private let sectionBarHeight: CGFloat = 24
     private let rowHeight: CGFloat = 44
     private let footerHeight: CGFloat = 28
 
@@ -358,7 +375,7 @@ final class LauncherPanelController: NSObject,
         searchField.drawsBackground = false
         searchField.focusRingType = .none
         searchField.font = .systemFont(ofSize: 20, weight: .regular)
-        searchField.placeholderString = "Search apps and snippets…"
+        searchField.placeholderString = "Search apps, snippets, or files…"
         searchField.delegate = self
 
         modePill.translatesAutoresizingMaskIntoConstraints = false
@@ -377,6 +394,12 @@ final class LauncherPanelController: NSObject,
         topDivider.translatesAutoresizingMaskIntoConstraints = false
         topDivider.wantsLayer = true
         topDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.3).cgColor
+
+        sectionHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
+        sectionHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        sectionHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        sectionHeaderLabel.textColor = .tertiaryLabelColor
+        sectionHeaderContainer.addSubview(sectionHeaderLabel)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("result"))
         column.resizingMask = .autoresizingMask
@@ -428,11 +451,13 @@ final class LauncherPanelController: NSObject,
 
         visualEffect.addSubview(searchHeader)
         visualEffect.addSubview(topDivider)
+        visualEffect.addSubview(sectionHeaderContainer)
         visualEffect.addSubview(scrollView)
         visualEffect.addSubview(emptyLabel)
         visualEffect.addSubview(bottomDivider)
         visualEffect.addSubview(footer)
 
+        sectionHeaderHeightConstraint = sectionHeaderContainer.heightAnchor.constraint(equalToConstant: 0)
         scrollHeightConstraint = scrollView.heightAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
@@ -460,7 +485,15 @@ final class LauncherPanelController: NSObject,
             topDivider.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            sectionHeaderContainer.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            sectionHeaderContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            sectionHeaderContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            sectionHeaderHeightConstraint,
+
+            sectionHeaderLabel.leadingAnchor.constraint(equalTo: sectionHeaderContainer.leadingAnchor, constant: 16),
+            sectionHeaderLabel.bottomAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor, constant: -2),
+
+            scrollView.topAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             scrollHeightConstraint,
@@ -514,7 +547,8 @@ final class LauncherPanelController: NSObject,
 
         searchField.stringValue = ""
         modePill.isHidden = true
-        updateResults(initialResults)
+        isSearchingFiles = false
+        updateResults(initialResults, sectionTitle: initialResults.isEmpty ? nil : "Suggestions")
         updatePanelFrame(reposition: true)
         panel.orderFrontRegardless()
         panel.makeKey()
@@ -549,8 +583,14 @@ final class LauncherPanelController: NSObject,
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
-    func updateResults(_ newResults: [SearchResult]) {
+    func updateResults(
+        _ newResults: [SearchResult],
+        sectionTitle: String? = nil,
+        searchingFiles: Bool = false
+    ) {
         results = newResults
+        self.sectionTitle = sectionTitle
+        self.isSearchingFiles = searchingFiles
         tableView.reloadData()
 
         if !results.isEmpty {
@@ -559,7 +599,18 @@ final class LauncherPanelController: NSObject,
             emptyLabel.isHidden = true
         } else {
             tableView.deselectAll(nil)
+            emptyLabel.stringValue = searchingFiles
+                ? "Searching files…"
+                : "No matching apps, snippets, or files"
             emptyLabel.isHidden = searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+
+        if let title = sectionTitle, !results.isEmpty {
+            sectionHeaderLabel.stringValue = title
+            sectionHeaderContainer.isHidden = false
+        } else {
+            sectionHeaderLabel.stringValue = ""
+            sectionHeaderContainer.isHidden = true
         }
 
         refreshDefaultFooterHint()
@@ -569,7 +620,10 @@ final class LauncherPanelController: NSObject,
     private func updatePanelFrame(reposition: Bool) {
         let screen = reposition ? activeScreen() : (panel.screen ?? activeScreen())
         let visibleFrame = screen.visibleFrame
-        let chromeHeight = searchBarHeight + 1 + 1 + footerHeight
+        let activeSectionHeight: CGFloat = (sectionTitle != nil && !results.isEmpty) ? sectionBarHeight : 0
+        sectionHeaderHeightConstraint.constant = activeSectionHeight
+
+        let chromeHeight = searchBarHeight + 1 + activeSectionHeight + 1 + footerHeight
         let topAnchor = reposition
             ? visibleFrame.maxY - (visibleFrame.height * 0.22)
             : min(panel.frame.maxY, visibleFrame.maxY - 24)
@@ -634,7 +688,9 @@ final class LauncherPanelController: NSObject,
 
     private func refreshDefaultFooterHint() {
         guard let item = selectedResult() else {
-            statusLabel.stringValue = "Type to search apps or start with ; for snippets"
+            statusLabel.stringValue = isSearchingFiles
+                ? "Searching files…"
+                : "Type to search apps, files, or start with ; for snippets"
             return
         }
         switch item.kind {
@@ -644,6 +700,10 @@ final class LauncherPanelController: NSObject,
                 : "↵ Launch app   ⌘↵ Reveal in Finder"
         case .snippet:
             statusLabel.stringValue = "↵ Paste snippet   ⌘↵ Copy to clipboard"
+        case .file:
+            statusLabel.stringValue = item.isDirectory
+                ? "↵ Open folder   ⌘↵ Reveal in Finder"
+                : "↵ Open file   ⌘↵ Reveal in Finder"
         }
     }
 

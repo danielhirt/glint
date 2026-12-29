@@ -135,6 +135,21 @@ final class AppDiscovery {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    func openFile(path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    static func stableID(for app: NSRunningApplication) -> String? {
+        guard app.activationPolicy == .regular else { return nil }
+        if let url = app.bundleURL {
+            return "app:\(url.resolvingSymlinksInPath().path)"
+        }
+        if let bid = app.bundleIdentifier {
+            return "app:\(bid)"
+        }
+        return nil
+    }
+
     nonisolated static func scanDirectories(
         _ dirs: [String],
         includeFinder: Bool = true

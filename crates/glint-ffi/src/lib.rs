@@ -1,5 +1,5 @@
 use glint_core::Engine;
-use glint_core::search::AppEntry;
+use glint_core::search::{AppEntry, FileEntry};
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
@@ -88,6 +88,41 @@ pub unsafe extern "C" fn glint_engine_set_apps_json(
     }
 }
 
+/// Records an OS-wide application activation timestamp for empty-query suggestions.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `app_id` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_record_activation(
+    engine: *mut GlintEngine,
+    app_id: *const c_char,
+) {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return;
+    };
+    if let Some(id) = unsafe { c_str_to_str(app_id) } {
+        engine.inner.record_activation(id);
+    }
+}
+
+/// Sets or clears the currently frontmost application ID (demoted on empty queries).
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `app_id` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_set_frontmost_app(
+    engine: *mut GlintEngine,
+    app_id: *const c_char,
+) {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return;
+    };
+    let id = unsafe { c_str_to_str(app_id) }.map(str::to_string);
+    engine.inner.set_frontmost_app(id);
+}
+
 /// Searches apps and snippets for `query` and returns a JSON array of `SearchResult`.
 ///
 /// # Safety
@@ -106,6 +141,29 @@ pub unsafe extern "C" fn glint_engine_search_json(
     json_to_c_string(&results)
 }
 
+/// Ranks candidate `FileEntry` records for fallback file search, returning a JSON array of
+/// `SearchResult`.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `query` and `files_json` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_rank_files_json(
+    engine: *const GlintEngine,
+    query: *const c_char,
+    files_json: *const c_char,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let query_str = unsafe { c_str_to_str(query) }.unwrap_or("");
+    let files: Vec<FileEntry> = unsafe { c_str_to_str(files_json) }
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let results = engine.inner.rank_files(query_str, &files, None);
+    json_to_c_string(&results)
+}
+
 /// Records a use of `item_id` in the frecency store and persists it to disk.
 ///
 /// # Safety
@@ -118,6 +176,26 @@ pub unsafe extern "C" fn glint_engine_record_use(engine: *mut GlintEngine, item_
     };
     if let Some(id) = unsafe { c_str_to_str(item_id) } {
         engine.inner.record_use(id);
+    }
+}
+
+/// Records a use of `item_id` associated with `query` for per-query memory and global frecency.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `item_id` and `query` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_record_use_with_query(
+    engine: *mut GlintEngine,
+    item_id: *const c_char,
+    query: *const c_char,
+) {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return;
+    };
+    if let Some(id) = unsafe { c_str_to_str(item_id) } {
+        let q = unsafe { c_str_to_str(query) };
+        engine.inner.record_use_with_query(id, q);
     }
 }
 
@@ -164,6 +242,26 @@ pub unsafe extern "C" fn glint_engine_effective_app_dirs_json(
     let dirs: Vec<String> = engine
         .inner
         .effective_app_dirs(&defaults)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    json_to_c_string(&dirs)
+}
+
+/// Resolves effective fallback file search directories from config or home directory.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_effective_file_search_dirs_json(
+    engine: *const GlintEngine,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let dirs: Vec<String> = engine
+        .inner
+        .effective_file_search_dirs()
         .into_iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
@@ -217,7 +315,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn ffi_roundtrip_search_config_and_snippet_by_id() {
+    fn ffi_roundtrip_search_config_files_and_snippet_by_id() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -237,10 +335,15 @@ mod tests {
         }));
 
         let apps_json = CString::new(
-            r#"[{"id":"com.apple.Safari","name":"Safari","path":"/Applications/Safari.app","is_running":true,"keywords":[]}]"#,
+            r#"[{"id":"app:/Applications/Safari.app","name":"Safari","path":"/Applications/Safari.app","is_running":true,"keywords":[]}]"#,
+        )
+        .unwrap();
+        let files_json = CString::new(
+            r#"[{"path":"/Users/daniel/Documents/Budget.xlsx","name":"Budget.xlsx","parent":"~/Documents","is_directory":false}]"#,
         )
         .unwrap();
         let query = CString::new("saf").unwrap();
+        let file_query = CString::new("budget").unwrap();
         let snippet_id = CString::new("snippet:kw:hi").unwrap();
         let clipboard = CString::new("Glint").unwrap();
 
@@ -258,6 +361,13 @@ mod tests {
             let res_str = CStr::from_ptr(res_ptr).to_str().unwrap();
             assert!(res_str.contains("Safari"));
             glint_string_free(res_ptr);
+
+            let files_ptr =
+                glint_engine_rank_files_json(engine, file_query.as_ptr(), files_json.as_ptr());
+            assert!(!files_ptr.is_null());
+            let files_str = CStr::from_ptr(files_ptr).to_str().unwrap();
+            assert!(files_str.contains("Budget.xlsx"));
+            glint_string_free(files_ptr);
 
             let rendered_ptr =
                 glint_engine_render_snippet(engine, snippet_id.as_ptr(), clipboard.as_ptr());

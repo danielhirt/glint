@@ -7,6 +7,21 @@ enum ThemeOption: String, Decodable {
     case light
 }
 
+enum FallbackMode: String, Decodable {
+    case files
+    case none
+}
+
+struct FallbackConfig: Decodable, Equatable {
+    let mode: FallbackMode
+    let searchDirs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case searchDirs = "search_dirs"
+    }
+}
+
 struct AppearanceConfig: Decodable, Equatable {
     let width: Int
     let maxResults: Int
@@ -26,12 +41,14 @@ struct GlintConfig: Decodable, Equatable {
     let appDirs: [String]?
     let snippetsPath: String?
     let appearance: AppearanceConfig
+    let fallback: FallbackConfig
 
     enum CodingKeys: String, CodingKey {
         case hotkey
         case appDirs = "app_dirs"
         case snippetsPath = "snippets_path"
         case appearance
+        case fallback
     }
 }
 
@@ -93,9 +110,24 @@ struct AppEntry: Encodable {
     }
 }
 
+struct FileEntry: Encodable, Sendable, Equatable {
+    let path: String
+    let name: String
+    let parent: String
+    let isDirectory: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case name
+        case parent
+        case isDirectory = "is_directory"
+    }
+}
+
 enum ItemKind: String, Decodable {
     case app
     case snippet
+    case file
 }
 
 struct SearchResult: Decodable, Equatable {
@@ -105,6 +137,7 @@ struct SearchResult: Decodable, Equatable {
     let subtitle: String
     let path: String?
     let isRunning: Bool
+    let isDirectory: Bool
     let keyword: String?
     let matchIndices: [Int]
     let score: Int64
@@ -116,6 +149,7 @@ struct SearchResult: Decodable, Equatable {
         case subtitle
         case path
         case isRunning = "is_running"
+        case isDirectory = "is_directory"
         case keyword
         case matchIndices = "match_indices"
         case score
@@ -168,6 +202,22 @@ final class CoreBridge {
         }
     }
 
+    func recordActivation(appID: String) {
+        appID.withCString { ptr in
+            glint_engine_record_activation(handle, ptr)
+        }
+    }
+
+    func setFrontmostApp(appID: String?) {
+        if let appID {
+            appID.withCString { ptr in
+                glint_engine_set_frontmost_app(handle, ptr)
+            }
+        } else {
+            glint_engine_set_frontmost_app(handle, nil)
+        }
+    }
+
     func search(_ query: String) -> [SearchResult] {
         let raw: String? = query.withCString { ptr in
             takeString(glint_engine_search_json(handle, ptr))
@@ -181,9 +231,36 @@ final class CoreBridge {
         return results
     }
 
-    func recordUse(id: String) {
-        id.withCString { ptr in
-            glint_engine_record_use(handle, ptr)
+    func rankFiles(query: String, files: [FileEntry]) -> [SearchResult] {
+        guard !files.isEmpty,
+              let filesData = try? encoder.encode(files),
+              let filesJSON = String(data: filesData, encoding: .utf8)
+        else {
+            return []
+        }
+        let raw: String? = query.withCString { qPtr in
+            filesJSON.withCString { fPtr in
+                takeString(glint_engine_rank_files_json(handle, qPtr, fPtr))
+            }
+        }
+        guard let raw,
+              let data = raw.data(using: .utf8),
+              let results = try? decoder.decode([SearchResult].self, from: data)
+        else {
+            return []
+        }
+        return results
+    }
+
+    func recordUse(id: String, query: String? = nil) {
+        id.withCString { idPtr in
+            if let query {
+                query.withCString { qPtr in
+                    glint_engine_record_use_with_query(handle, idPtr, qPtr)
+                }
+            } else {
+                glint_engine_record_use(handle, idPtr)
+            }
         }
     }
 
@@ -212,6 +289,16 @@ final class CoreBridge {
               let dirs = try? decoder.decode([String].self, from: outData)
         else {
             return defaults
+        }
+        return dirs
+    }
+
+    func effectiveFileSearchDirs() -> [String] {
+        guard let raw = takeString(glint_engine_effective_file_search_dirs_json(handle)),
+              let data = raw.data(using: .utf8),
+              let dirs = try? decoder.decode([String].self, from: data)
+        else {
+            return [NSHomeDirectory()]
         }
         return dirs
     }

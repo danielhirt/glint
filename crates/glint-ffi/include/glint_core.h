@@ -16,8 +16,20 @@ char *glint_engine_get_config_json(const GlintEngine *engine);
 char *glint_engine_reload_if_changed_json(GlintEngine *engine);
 char *glint_engine_force_reload_json(GlintEngine *engine);
 void glint_engine_set_apps_json(GlintEngine *engine, const char *apps_json);
+void glint_engine_record_activation(GlintEngine *engine, const char *app_id);
+void glint_engine_set_frontmost_app(GlintEngine *engine, const char *app_id);
 char *glint_engine_search_json(const GlintEngine *engine, const char *query);
+char *glint_engine_rank_files_json(
+    const GlintEngine *engine,
+    const char *query,
+    const char *files_json
+);
 void glint_engine_record_use(GlintEngine *engine, const char *item_id);
+void glint_engine_record_use_with_query(
+    GlintEngine *engine,
+    const char *item_id,
+    const char *query
+);
 char *glint_engine_render_snippet(
     const GlintEngine *engine,
     const char *snippet_id,
@@ -27,6 +39,7 @@ char *glint_engine_effective_app_dirs_json(
     const GlintEngine *engine,
     const char *defaults_json
 );
+char *glint_engine_effective_file_search_dirs_json(const GlintEngine *engine);
 
 void glint_string_free(char *ptr);
 

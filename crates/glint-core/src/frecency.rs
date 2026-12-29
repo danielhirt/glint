@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 7-day half-life in seconds.
 const HALF_LIFE_SECS: f64 = 7.0 * 86_400.0;
+const MAX_STORED_QUERIES: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageRecord {
@@ -19,6 +20,9 @@ pub struct UsageRecord {
 pub struct FrecencyStore {
     #[serde(default)]
     pub entries: HashMap<String, UsageRecord>,
+    /// Per-query selection memory: normalized query -> item_id -> decaying usage record.
+    #[serde(default)]
+    pub query_picks: HashMap<String, HashMap<String, UsageRecord>>,
 }
 
 impl FrecencyStore {
@@ -82,15 +86,17 @@ impl FrecencyStore {
     }
 
     pub fn record_at(&mut self, id: &str, now_secs: i64) {
-        let entry = self.entries.entry(id.to_string()).or_insert(UsageRecord {
-            count: 0,
-            score: 0.0,
-            last_used: now_secs,
-        });
-        let decayed = decay(entry.score, (now_secs - entry.last_used).max(0));
-        entry.count = entry.count.saturating_add(1);
-        entry.score = decayed + 1.0;
-        entry.last_used = now_secs;
+        bump_record(&mut self.entries, id, now_secs);
+    }
+
+    pub fn record_with_query_at(&mut self, id: &str, raw_query: Option<&str>, now_secs: i64) {
+        self.record_at(id, now_secs);
+
+        if let Some(normalized) = raw_query.and_then(normalize_query_key) {
+            let picks = self.query_picks.entry(normalized).or_default();
+            bump_record(picks, id, now_secs);
+            self.prune_query_picks();
+        }
     }
 
     pub fn score_at(&self, id: &str, now_secs: i64) -> f64 {
@@ -99,6 +105,59 @@ impl FrecencyStore {
             None => 0.0,
         }
     }
+
+    pub fn query_score_at(&self, raw_query: &str, id: &str, now_secs: i64) -> f64 {
+        let Some(normalized) = normalize_query_key(raw_query) else {
+            return 0.0;
+        };
+        let Some(picks) = self.query_picks.get(&normalized) else {
+            return 0.0;
+        };
+        match picks.get(id) {
+            Some(record) => decay(record.score, (now_secs - record.last_used).max(0)),
+            None => 0.0,
+        }
+    }
+
+    fn prune_query_picks(&mut self) {
+        if self.query_picks.len() <= MAX_STORED_QUERIES {
+            return;
+        }
+        let mut by_recency: Vec<(String, i64)> = self
+            .query_picks
+            .iter()
+            .map(|(q, picks)| {
+                let latest = picks.values().map(|r| r.last_used).max().unwrap_or(0);
+                (q.clone(), latest)
+            })
+            .collect();
+        by_recency.sort_by_key(|(_, ts)| *ts);
+        let remove_count = self.query_picks.len().saturating_sub(MAX_STORED_QUERIES);
+        for (query, _) in by_recency.into_iter().take(remove_count) {
+            self.query_picks.remove(&query);
+        }
+    }
+}
+
+pub fn normalize_query_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(';').map(str::trim).unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_lowercase())
+}
+
+fn bump_record(map: &mut HashMap<String, UsageRecord>, id: &str, now_secs: i64) {
+    let entry = map.entry(id.to_string()).or_insert(UsageRecord {
+        count: 0,
+        score: 0.0,
+        last_used: now_secs,
+    });
+    let decayed = decay(entry.score, (now_secs - entry.last_used).max(0));
+    entry.count = entry.count.saturating_add(1);
+    entry.score = decayed + 1.0;
+    entry.last_used = now_secs;
 }
 
 fn backup_corrupt_file(path: &Path) -> io::Result<std::path::PathBuf> {
@@ -166,6 +225,15 @@ mod tests {
     }
 
     #[test]
+    fn tracks_per_query_picks_independently() {
+        let mut store = FrecencyStore::default();
+        let now = 1_700_000_000;
+        store.record_with_query_at("app:calendar", Some(" C "), now);
+        assert!((store.query_score_at("c", "app:calendar", now) - 1.0).abs() < 1e-6);
+        assert_eq!(store.query_score_at("ch", "app:calendar", now), 0.0);
+    }
+
+    #[test]
     fn round_trips_json_atomically() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -175,7 +243,7 @@ mod tests {
         let path = dir.join("frecency.json");
 
         let mut store = FrecencyStore::default();
-        store.record_at("app:terminal", 1_700_000_000);
+        store.record_with_query_at("app:terminal", Some("term"), 1_700_000_000);
         store.save_to(&path).unwrap();
 
         let (loaded, warning) = FrecencyStore::load_from_with_warning(&path);

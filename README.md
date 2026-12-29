@@ -1,11 +1,12 @@
 # Glint
 
-Glint is a fast, local-first command launcher for launching apps, switching between running apps, and expanding text snippets. It runs on macOS today, with a platform-agnostic Rust core built for a future Linux frontend.
+Glint is a fast, local-first command launcher for launching apps, switching between running apps, expanding text snippets, and finding local files. It runs on macOS today, with a platform-agnostic Rust core built for a future Linux frontend.
 
 ## What Glint does
 
-- **App launcher and switcher:** Press a global hotkey (default `Option+Space`) to open a floating panel, fuzzy-search installed `.app` bundles (accent-insensitive), and launch or focus an app. Frequently and recently used apps rank higher automatically.
+- **App launcher, switcher, and suggestions:** Press a global hotkey (default `Option+Space`) to open a floating panel. When the search field is empty, Glint shows **Suggestions** ranked by recent OS-wide app switches, running state, and frecency, demoting the app you're already in so `Option+Space` → `Return` jumps straight to your previous app. Typing learns per-query selections over time.
 - **Local snippets:** Store plain text snippets in `~/.config/glint/snippets.toml`, search them in the same palette (or prefix your query with `;` to filter to snippets), and paste or copy them.
+- **Fallback file search:** When a query doesn't match an application (default fallback mode), Glint searches local files and folders, ranks them with the same accent-insensitive fuzzy matcher and frecency store, and opens or reveals them. Direct paths starting with `~/` or `/` also resolve immediately.
 - **Zero background noise:** Glint doesn't register a Login Item, create extra macOS keychains, or run background file watchers. It checks file modification times when you open the panel and reloads changed config or snippets on demand.
 
 ## Requirements
@@ -40,8 +41,8 @@ To remove build outputs, run `make clean`. To check formatting and lints, run `m
 
 - **Open or close:** `Option+Space` (configurable)
 - **Move selection:** `Up` / `Down` or `Ctrl+P` / `Ctrl+N`
-- **Launch app, switch to running app, or paste snippet:** `Return`
-- **Reveal app in Finder or copy snippet without pasting:** `Cmd+Return`
+- **Launch app, switch to running app, paste snippet, or open file:** `Return`
+- **Reveal app or file in Finder, or copy snippet without pasting:** `Cmd+Return`
 - **Filter to snippets only:** start your query with `;`
 - **Reload config, snippets, and apps:** `Cmd+R`
 - **Close panel:** `Esc`
@@ -56,7 +57,7 @@ If you want `Return` to paste snippets directly into the previous app, grant Gli
 
 ## Configuration
 
-Glint reads OS-agnostic configuration from `~/.config/glint` and stores frecency data in `~/.local/share/glint/frecency.json`. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set in Glint's process environment (for example when launched from a shell or on Linux), Glint uses those directories instead. Both config files are optional; Glint uses defaults when they don't exist.
+Glint reads OS-agnostic configuration from `~/.config/glint` and stores frecency and per-query history in `~/.local/share/glint/frecency.json`. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set in Glint's process environment (for example when launched from a shell or on Linux), Glint uses those directories instead. Both config files are optional; Glint uses defaults when they don't exist.
 
 ### `~/.config/glint/config.toml`
 
@@ -70,6 +71,10 @@ width = 640
 max_results = 8
 theme = "system" # "system", "dark", or "light"
 show_menu_bar_icon = true
+
+[fallback]
+mode = "files" # "files" (default) or "none"
+# search_dirs = ["~/Documents", "~/Downloads", "~/Desktop"]
 ```
 
 Combine at least one of `cmd`, `alt` (or `option`), or `ctrl` (plus optional `shift`) with letters, digits, `space`, `return`, `tab`, `escape`, or punctuation, or bind a function key (`f1`–`f12`) with or without modifiers. If you choose a shortcut that macOS reserves (such as `cmd+space`), disable the conflicting macOS shortcut first.
@@ -94,9 +99,9 @@ Typing an exact `keyword` always ranks that snippet first. Supported placeholder
 
 ## Architecture
 
-- `crates/glint-core`: Platform-agnostic Rust library for config parsing, accent-insensitive fuzzy matching, frecency scoring, snippet rendering, and unified search ranking.
+- `crates/glint-core`: Platform-agnostic Rust library for config parsing, accent-insensitive fuzzy matching, frecency and per-query scoring, suggestion ranking, snippet rendering, and file result ranking.
 - `crates/glint-ffi`: Minimal C ABI static library (`libglint_ffi.a`) and header (`include/glint_core.h`) bridging `glint-core` to non-Rust UI shells.
-- `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, running-app activation, and pasteboard actions.
+- `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, OS-wide app-activation observation, `mdfind` fallback file search, and pasteboard actions.
 
 A future Linux frontend can link `glint-core` directly as a Rust crate and share the same `~/.config/glint/` files.
 

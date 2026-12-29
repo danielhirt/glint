@@ -4,6 +4,7 @@ import AppKit
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let core = CoreBridge()
     private let discovery = AppDiscovery()
+    private let fileSearch = FileSearch()
     private let hotkeyManager = HotkeyManager()
     private let pasteService = PasteService()
     private let panelController = LauncherPanelController()
@@ -11,7 +12,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var activeHotkey: HotkeySpec?
     private var hotkeyWarning: String?
+    private var currentFallbackMode: FallbackMode = .files
+    private var currentMaxResults: Int = 8
     private var previousApp: NSRunningApplication?
+    private var activationObserver: NSObjectProtocol?
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
 
@@ -22,6 +26,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupSignalHandlers()
+        observeAppActivations()
         wirePanelCallbacks()
 
         let snapshot = core.configSnapshot()
@@ -32,7 +37,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        fileSearch.cancel()
         hotkeyManager.unregister()
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
     }
 
     private func setupSignalHandlers() {
@@ -50,14 +60,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         sigTermSource = termSource
     }
 
+    private func observeAppActivations() {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+
+        if let current = NSWorkspace.shared.frontmostApplication,
+           current.processIdentifier != selfPID,
+           let id = AppDiscovery.stableID(for: current)
+        {
+            core.recordActivation(appID: id)
+        }
+
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != selfPID
+            else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let id = AppDiscovery.stableID(for: app) else { return }
+                self.core.recordActivation(appID: id)
+            }
+        }
+    }
+
     private func wirePanelCallbacks() {
         panelController.iconProvider = { [weak self] path in
             self?.discovery.icon(forPath: path) ?? NSImage()
         }
 
         panelController.onQueryChanged = { [weak self] query in
-            guard let self else { return }
-            self.panelController.updateResults(self.core.search(query))
+            self?.handleQueryChanged(query)
         }
 
         panelController.onPrimaryAction = { [weak self] result in
@@ -71,9 +107,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.onReloadRequested = { [weak self] in
             self?.reloadAll(showStatus: true)
         }
+
+        panelController.onDismissed = { [weak self] in
+            self?.fileSearch.cancel()
+        }
     }
 
     private func applySnapshot(_ snapshot: ConfigSnapshot, forceAppRescan: Bool) {
+        currentFallbackMode = snapshot.config.fallback.mode
+        currentMaxResults = snapshot.config.appearance.maxResults
+
         panelController.applyAppearance(snapshot.config.appearance)
         updateMenuBarItem(visible: snapshot.config.appearance.showMenuBarIcon)
 
@@ -155,10 +198,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openPanel() {
+        fileSearch.cancel()
+
         let front = NSWorkspace.shared.frontmostApplication
         if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = front
         }
+
+        let frontmostID = previousApp.flatMap { AppDiscovery.stableID(for: $0) }
+        core.setFrontmostApp(appID: frontmostID)
 
         let report = core.reloadIfChanged()
         let snapshot = core.configSnapshot()
@@ -172,18 +220,72 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func handleQueryChanged(_ query: String) {
+        fileSearch.cancel()
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let instant = core.search(query)
+
+        if trimmed.isEmpty {
+            panelController.updateResults(
+                instant,
+                sectionTitle: instant.isEmpty ? nil : "Suggestions"
+            )
+            return
+        }
+
+        if trimmed.hasPrefix(";") {
+            panelController.updateResults(
+                instant,
+                sectionTitle: instant.isEmpty ? nil : "Snippets"
+            )
+            return
+        }
+
+        let hasAppMatch = instant.contains(where: { $0.kind == .app })
+        let isDirectPath = trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed == "~"
+        let shouldRunFallbackFiles = currentFallbackMode == .files
+            && !hasAppMatch
+            && (trimmed.count >= 2 || isDirectPath)
+
+        guard shouldRunFallbackFiles else {
+            panelController.updateResults(instant)
+            return
+        }
+
+        panelController.updateResults(
+            instant,
+            sectionTitle: nil,
+            searchingFiles: instant.isEmpty
+        )
+
+        let searchDirs = core.effectiveFileSearchDirs()
+        fileSearch.search(query: trimmed, dirs: searchDirs) { [weak self] candidates in
+            guard let self, self.panelController.isVisible else { return }
+            let currentTrimmed = self.panelController.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard currentTrimmed == trimmed else { return }
+
+            let rankedFiles = self.core.rankFiles(query: trimmed, files: candidates)
+            let merged = Array((instant + rankedFiles).prefix(self.currentMaxResults))
+            let title: String? = (instant.isEmpty && !rankedFiles.isEmpty) ? "Files" : nil
+            self.panelController.updateResults(merged, sectionTitle: title, searchingFiles: false)
+        }
+    }
+
     private func executePrimary(_ result: SearchResult) {
+        let query = panelController.currentQuery
+
         switch result.kind {
         case .app:
             guard let path = result.path else { return }
-            core.recordUse(id: result.id)
+            core.recordUse(id: result.id, query: query)
             panelController.hide()
             discovery.launchOrFocus(path: path)
 
         case .snippet:
             let clipboard = pasteService.currentClipboardString()
             guard let expanded = core.renderSnippet(id: result.id, clipboard: clipboard) else { return }
-            core.recordUse(id: result.id)
+            core.recordUse(id: result.id, query: query)
             let target = previousApp
             let outcome = pasteService.paste(expanded, into: target)
             switch outcome {
@@ -196,12 +298,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 panelController.hideAfter(delay: 0.9)
             }
+
+        case .file:
+            guard let path = result.path else { return }
+            core.recordUse(id: result.id, query: query)
+            panelController.hide()
+            discovery.openFile(path: path)
         }
     }
 
     private func executeSecondary(_ result: SearchResult) {
+        let query = panelController.currentQuery
+
         switch result.kind {
-        case .app:
+        case .app, .file:
             guard let path = result.path else { return }
             panelController.hide()
             discovery.revealInFinder(path: path)
@@ -209,7 +319,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         case .snippet:
             let clipboard = pasteService.currentClipboardString()
             guard let expanded = core.renderSnippet(id: result.id, clipboard: clipboard) else { return }
-            core.recordUse(id: result.id)
+            core.recordUse(id: result.id, query: query)
             pasteService.copyToClipboard(expanded)
             panelController.showTransientStatus("Copied to clipboard", duration: 1.5)
             panelController.hideAfter(delay: 0.35)
@@ -222,8 +332,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         applySnapshot(snapshot, forceAppRescan: true)
 
         if panelController.isVisible {
-            let refreshed = core.search(panelController.currentQuery)
-            panelController.updateResults(refreshed)
+            handleQueryChanged(panelController.currentQuery)
         }
 
         if showStatus && panelController.isVisible {

@@ -7,9 +7,10 @@ pub mod snippets;
 use chrono::Local;
 use config::{Config, HotkeySpec, Paths};
 use frecency::FrecencyStore;
-use search::{AppEntry, SearchResult, search_items};
+use search::{AppEntry, FileEntry, SearchResult, rank_file_results, search_items};
 use serde::Serialize;
 use snippets::{IndexedSnippet, RenderContext, load_snippets, render_snippet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,8 @@ pub struct Engine {
     apps: Vec<AppEntry>,
     snippets: Vec<IndexedSnippet>,
     frecency: FrecencyStore,
+    recent_activations: HashMap<String, i64>,
+    frontmost_app_id: Option<String>,
     config_mtime: Option<SystemTime>,
     snippets_mtime: Option<SystemTime>,
     config_warning: Option<String>,
@@ -73,6 +76,8 @@ impl Engine {
             apps: Vec::new(),
             snippets,
             frecency,
+            recent_activations: HashMap::new(),
+            frontmost_app_id: None,
             config_mtime,
             snippets_mtime,
             config_warning,
@@ -126,8 +131,21 @@ impl Engine {
             .effective_app_dirs(&self.paths, platform_defaults)
     }
 
+    pub fn effective_file_search_dirs(&self) -> Vec<PathBuf> {
+        self.config.effective_file_search_dirs(&self.paths)
+    }
+
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
+    }
+
+    pub fn record_activation(&mut self, app_id: &str) {
+        self.recent_activations
+            .insert(app_id.to_string(), now_unix_secs());
+    }
+
+    pub fn set_frontmost_app(&mut self, app_id: Option<String>) {
+        self.frontmost_app_id = app_id;
     }
 
     pub fn snippets(&self) -> &[IndexedSnippet] {
@@ -196,13 +214,30 @@ impl Engine {
             &self.apps,
             &self.snippets,
             &self.frecency,
+            &self.recent_activations,
+            self.frontmost_app_id.as_deref(),
             now_unix_secs(),
             max,
         )
     }
 
+    pub fn rank_files(
+        &self,
+        query: &str,
+        files: &[FileEntry],
+        limit: Option<usize>,
+    ) -> Vec<SearchResult> {
+        let max = limit.unwrap_or(self.config.appearance.max_results);
+        rank_file_results(query, files, &self.frecency, now_unix_secs(), max)
+    }
+
     pub fn record_use(&mut self, item_id: &str) {
-        self.frecency.record_at(item_id, now_unix_secs());
+        self.record_use_with_query(item_id, None);
+    }
+
+    pub fn record_use_with_query(&mut self, item_id: &str, query: Option<&str>) {
+        self.frecency
+            .record_with_query_at(item_id, query, now_unix_secs());
         if self.frecency.save_to(&self.paths.frecency_file()).is_ok() {
             self.frecency_warning = None;
         }
@@ -317,15 +352,26 @@ content = "Hello {{clipboard}}!"
             Some("Hello world!".to_string())
         );
 
-        engine.record_use("com.apple.Notes");
+        engine.record_use_with_query("com.apple.Notes", Some("n"));
         let empty = engine.search("", None);
         assert_eq!(empty[0].title, "Notes");
+
+        // Demoting frontmost app surfaces Mail first on empty query.
+        engine.set_frontmost_app(Some("com.apple.Notes".into()));
+        let demoted = engine.search("", None);
+        assert_eq!(demoted[0].title, "Mail");
 
         let engine2 = Engine::new(paths);
         assert!(
             engine2
                 .frecency
                 .score_at("com.apple.Notes", now_unix_secs())
+                > 0.5
+        );
+        assert!(
+            engine2
+                .frecency
+                .query_score_at("n", "com.apple.Notes", now_unix_secs())
                 > 0.5
         );
 
