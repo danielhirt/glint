@@ -5,7 +5,7 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
 ## What Glint does
 
 - **App launcher, switcher, and suggestions:** Press a global hotkey (default `Option+Space`) to open a floating panel. When the search field is empty, Glint shows **Suggestions** ranked by recent OS-wide app switches, running state, and frecency, demoting the app you're already in so `Option+Space` → `Return` jumps straight to your previous app. Typing learns per-query selections over time.
-- **Local snippets:** Store plain text snippets in `~/.config/glint/snippets.toml`, search them in the same palette (or prefix your query with `;` to filter to snippets), and paste or copy them.
+- **Local snippets:** Store plain text snippets in `~/.config/glint/snippets.toml`, search them in the same palette (or prefix your query with `;` to filter to snippets), paste or copy them, and add, edit, or delete snippets inline without leaving the launcher.
 - **Fallback file search:** When a query doesn't match an application (default fallback mode), Glint searches local files and folders, ranks them with the same accent-insensitive fuzzy matcher and frecency store, and opens or reveals them. Direct paths starting with `~/` or `/` also resolve immediately.
 - **Zero background noise:** Glint doesn't register a Login Item, create extra macOS keychains, or run background file watchers. It checks file modification times when you open the panel and reloads changed config or snippets on demand.
 
@@ -44,6 +44,9 @@ To remove build outputs, run `make clean`. To check formatting and lints, run `m
 - **Launch app, switch to running app, paste snippet, or open file:** `Return`
 - **Reveal app or file in Finder, or copy snippet without pasting:** `Cmd+Return`
 - **Filter to snippets only:** start your query with `;`
+- **Create a new snippet inline:** `Cmd+N` (save with `Cmd+Return`, cancel with `Esc`)
+- **Edit the selected snippet inline:** `Cmd+E`
+- **Delete the selected snippet (or the snippet being edited):** `Cmd+Delete` twice to confirm
 - **Reload config, snippets, and apps:** `Cmd+R`
 - **Close panel:** `Esc`
 

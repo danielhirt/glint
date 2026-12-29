@@ -7,7 +7,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snippet {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyword: Option<String>,
     pub content: String,
 }
@@ -18,7 +18,49 @@ pub struct IndexedSnippet {
     pub snippet: Snippet,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnippetPayload {
+    pub id: String,
+    pub name: String,
+    pub keyword: Option<String>,
+    pub content: String,
+}
+
+impl From<&IndexedSnippet> for SnippetPayload {
+    fn from(entry: &IndexedSnippet) -> Self {
+        Self {
+            id: entry.id.clone(),
+            name: entry.snippet.name.clone(),
+            keyword: entry.snippet.normalized_keyword().map(str::to_string),
+            content: entry.snippet.content.clone(),
+        }
+    }
+}
+
 impl Snippet {
+    pub fn validated(
+        name: String,
+        keyword: Option<String>,
+        content: String,
+    ) -> Result<Self, String> {
+        let trimmed_name = name.trim().to_string();
+        if trimmed_name.is_empty() {
+            return Err("snippet name cannot be empty".to_string());
+        }
+        if content.is_empty() {
+            return Err("snippet content cannot be empty".to_string());
+        }
+        let normalized_kw = keyword
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+
+        Ok(Self {
+            name: trimmed_name,
+            keyword: normalized_kw,
+            content,
+        })
+    }
+
     pub fn base_id(&self, index: usize) -> String {
         if let Some(kw) = self.normalized_keyword() {
             return format!("snippet:kw:{}", kw.to_lowercase());
@@ -81,7 +123,7 @@ pub fn index_snippets(snippets: Vec<Snippet>) -> Vec<IndexedSnippet> {
         .collect()
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 struct SnippetsFile {
     #[serde(default, alias = "snippets")]
     snippet: Vec<Snippet>,
@@ -96,6 +138,38 @@ pub fn load_snippets(path: &Path) -> Result<Vec<IndexedSnippet>, String> {
     let parsed: SnippetsFile =
         toml::from_str(&raw).map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
     Ok(index_snippets(parsed.snippet))
+}
+
+/// Atomically writes snippets to `path` as clean TOML (`[[snippet]]` entries).
+pub fn save_snippets(path: &Path, snippets: &[Snippet]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+
+    let encoded = if snippets.is_empty() {
+        String::new()
+    } else {
+        let doc = SnippetsFile {
+            snippet: snippets.to_vec(),
+        };
+        toml::to_string_pretty(&doc)
+            .map_err(|err| format!("failed to serialize snippets: {err}"))?
+    };
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snippets.toml"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, encoded)
+        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|err| format!("failed to replace {}: {err}", path.display()))?;
+    Ok(())
 }
 
 pub struct RenderContext<'a> {
@@ -194,6 +268,36 @@ content = "{{date}}"
         assert_eq!(snippets[2].id, "snippet:name:iso date");
         assert_eq!(snippets[0].snippet.content, "Best,\nDaniel");
         assert_eq!(snippets[0].snippet.preview(), "Best, Daniel");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saves_and_round_trips_multiline_and_special_snippets() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("glint-snippets-save-{nanos}"));
+        let path = dir.join("nested").join("snippets.toml");
+
+        let input = vec![
+            Snippet::validated(
+                "Sign-off".into(),
+                Some("sig".into()),
+                "Best,\n\"Daniel\" \\ {{date}}".into(),
+            )
+            .unwrap(),
+            Snippet::validated("No Keyword".into(), Some("   ".into()), "Plain text".into())
+                .unwrap(),
+        ];
+
+        save_snippets(&path, &input).unwrap();
+        let loaded = load_snippets(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].snippet, input[0]);
+        assert_eq!(loaded[1].snippet.keyword, None);
+        assert_eq!(loaded[1].snippet.content, "Plain text");
 
         let _ = fs::remove_dir_all(dir);
     }

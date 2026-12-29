@@ -9,7 +9,10 @@ use config::{Config, HotkeySpec, Paths};
 use frecency::FrecencyStore;
 use search::{AppEntry, FileEntry, SearchResult, rank_file_results, search_items};
 use serde::Serialize;
-use snippets::{IndexedSnippet, RenderContext, load_snippets, render_snippet};
+use snippets::{
+    IndexedSnippet, RenderContext, Snippet, SnippetPayload, index_snippets, load_snippets,
+    render_snippet, save_snippets,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -255,6 +258,79 @@ impl Engine {
         };
         Some(render_snippet(&entry.snippet.content, &ctx))
     }
+
+    pub fn get_snippet_by_id(&self, snippet_id: &str) -> Option<SnippetPayload> {
+        self.snippets
+            .iter()
+            .find(|s| s.id == snippet_id)
+            .map(SnippetPayload::from)
+    }
+
+    pub fn create_snippet(
+        &mut self,
+        name: String,
+        keyword: Option<String>,
+        content: String,
+    ) -> Result<SnippetPayload, String> {
+        let new_snippet = Snippet::validated(name, keyword, content)?;
+        let mut updated: Vec<Snippet> = self.snippets.iter().map(|s| s.snippet.clone()).collect();
+        let target_idx = updated.len();
+        updated.push(new_snippet);
+
+        let snippets_file = self.config.resolved_snippets_path(&self.paths);
+        save_snippets(&snippets_file, &updated)?;
+        self.snippets = index_snippets(updated);
+        self.snippets_mtime = file_mtime(&snippets_file);
+        self.snippets_warning = None;
+
+        Ok(SnippetPayload::from(&self.snippets[target_idx]))
+    }
+
+    pub fn update_snippet(
+        &mut self,
+        snippet_id: &str,
+        name: String,
+        keyword: Option<String>,
+        content: String,
+    ) -> Result<SnippetPayload, String> {
+        let pos = self
+            .snippets
+            .iter()
+            .position(|s| s.id == snippet_id)
+            .ok_or_else(|| format!("snippet '{snippet_id}' not found"))?;
+        let edited = Snippet::validated(name, keyword, content)?;
+
+        let mut updated: Vec<Snippet> = self.snippets.iter().map(|s| s.snippet.clone()).collect();
+        updated[pos] = edited;
+
+        let snippets_file = self.config.resolved_snippets_path(&self.paths);
+        save_snippets(&snippets_file, &updated)?;
+        self.snippets = index_snippets(updated);
+        self.snippets_mtime = file_mtime(&snippets_file);
+        self.snippets_warning = None;
+
+        let payload = SnippetPayload::from(&self.snippets[pos]);
+        if self.frecency.rename_id(snippet_id, &payload.id) {
+            let _ = self.frecency.save_to(&self.paths.frecency_file());
+        }
+        Ok(payload)
+    }
+
+    pub fn delete_snippet(&mut self, snippet_id: &str) -> Result<bool, String> {
+        let Some(pos) = self.snippets.iter().position(|s| s.id == snippet_id) else {
+            return Ok(false);
+        };
+
+        let mut updated: Vec<Snippet> = self.snippets.iter().map(|s| s.snippet.clone()).collect();
+        updated.remove(pos);
+
+        let snippets_file = self.config.resolved_snippets_path(&self.paths);
+        save_snippets(&snippets_file, &updated)?;
+        self.snippets = index_snippets(updated);
+        self.snippets_mtime = file_mtime(&snippets_file);
+        self.snippets_warning = None;
+        Ok(true)
+    }
 }
 
 fn join_warnings(warnings: &[String]) -> Option<String> {
@@ -393,6 +469,63 @@ content = "Hello {{clipboard}}!"
         assert!(fixed.config_reloaded);
         assert!(fixed.warning.is_none());
         assert!(engine.config_snapshot().warning.is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_creates_updates_and_deletes_snippets_persisting_toml_and_frecency() {
+        let (root, paths) = temp_paths("snippet-crud");
+        let mut engine = Engine::new(paths.clone());
+
+        // Validation rejects empty name or content.
+        assert!(
+            engine
+                .create_snippet("   ".into(), None, "body".into())
+                .is_err()
+        );
+        assert!(
+            engine
+                .create_snippet("Valid".into(), None, String::new())
+                .is_err()
+        );
+
+        let created = engine
+            .create_snippet(
+                "Email Sign-off".into(),
+                Some("sig".into()),
+                "Best,\nDaniel".into(),
+            )
+            .unwrap();
+        assert_eq!(created.id, "snippet:kw:sig");
+        assert_eq!(engine.get_snippet_by_id(&created.id), Some(created.clone()));
+
+        engine.record_use_with_query(&created.id, Some("sig"));
+
+        let updated = engine
+            .update_snippet(
+                &created.id,
+                "Work Sign-off".into(),
+                Some("wsig".into()),
+                "Thanks,\nDaniel".into(),
+            )
+            .unwrap();
+        assert_eq!(updated.id, "snippet:kw:wsig");
+        assert!(engine.frecency.score_at(&updated.id, now_unix_secs()) > 0.5);
+
+        // Fresh engine sees persisted TOML update immediately.
+        let reloaded = Engine::new(paths.clone());
+        assert_eq!(
+            reloaded.get_snippet_by_id(&updated.id),
+            Some(updated.clone())
+        );
+
+        assert!(engine.delete_snippet(&updated.id).unwrap());
+        assert!(!engine.delete_snippet(&updated.id).unwrap());
+        assert!(engine.snippets().is_empty());
+
+        let reloaded_after_delete = Engine::new(paths);
+        assert!(reloaded_after_delete.snippets().is_empty());
 
         let _ = fs::remove_dir_all(root);
     }

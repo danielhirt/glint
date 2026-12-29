@@ -1,19 +1,35 @@
 import AppKit
 
 private final class NonActivatingPanel: NSPanel {
+    var isEditingSnippet = false
     var onMoveUp: (() -> Void)?
     var onMoveDown: (() -> Void)?
     var onCommandReturn: (() -> Void)?
     var onCommandReload: (() -> Void)?
+    var onCommandNewSnippet: (() -> Void)?
+    var onCommandEditSnippet: (() -> Void)?
+    var onCommandDeleteSnippet: (() -> Void)?
+    var onEscapeKey: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscapeKey?()
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Mask only explicit shortcut modifiers so Caps Lock, Num Lock, or Fn don't disable bindings.
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-        if flags == .control, let chars = event.charactersIgnoringModifiers?.lowercased() {
+        if flags.isEmpty && event.keyCode == 53 { // Esc
+            onEscapeKey?()
+            return true
+        }
+
+        if !isEditingSnippet, flags == .control,
+           let chars = event.charactersIgnoringModifiers?.lowercased()
+        {
             if chars == "n" {
                 onMoveDown?()
                 return true
@@ -29,11 +45,27 @@ private final class NonActivatingPanel: NSPanel {
                 onCommandReturn?()
                 return true
             }
+            if event.keyCode == 51 || event.keyCode == 117 { // Delete / Forward Delete
+                onCommandDeleteSnippet?()
+                return true
+            }
             if let chars = event.charactersIgnoringModifiers?.lowercased() {
                 switch chars {
                 case "r":
-                    onCommandReload?()
-                    return true
+                    if !isEditingSnippet {
+                        onCommandReload?()
+                        return true
+                    }
+                case "n":
+                    if !isEditingSnippet {
+                        onCommandNewSnippet?()
+                        return true
+                    }
+                case "e":
+                    if !isEditingSnippet {
+                        onCommandEditSnippet?()
+                        return true
+                    }
                 case "a":
                     if NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self) {
                         return true
@@ -77,6 +109,9 @@ private final class TintedView: NSView {
     var fillProvider: ((NSAppearance) -> NSColor)? {
         didSet { updateFill() }
     }
+    var borderProvider: ((NSAppearance) -> NSColor)? {
+        didSet { updateFill() }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -93,9 +128,13 @@ private final class TintedView: NSView {
     }
 
     func updateFill() {
-        guard let fillProvider else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = fillProvider(effectiveAppearance).cgColor
+            if let fillProvider {
+                layer?.backgroundColor = fillProvider(effectiveAppearance).cgColor
+            }
+            if let borderProvider {
+                layer?.borderColor = borderProvider(effectiveAppearance).cgColor
+            }
         }
     }
 }
@@ -181,6 +220,267 @@ private final class ActionHintView: NSStackView {
         for key in keys {
             keycapsStack.addArrangedSubview(KeycapView(symbol: key))
         }
+    }
+}
+
+private final class SnippetTextView: NSTextView {
+    var onCancel: (() -> Void)?
+    var onBacktab: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+
+    override func insertBacktab(_ sender: Any?) {
+        onBacktab?()
+    }
+}
+
+private final class SnippetEditorView: NSView, NSTextFieldDelegate {
+    var onSaveRequested: (() -> Void)?
+    var onCancelRequested: (() -> Void)?
+
+    private let headerIcon = NSImageView()
+    private let headerTitle = NSTextField(labelWithString: "New Snippet")
+    private let headerSubtitle = NSTextField(labelWithString: "Saved in snippets.toml")
+
+    private let nameCaption = NSTextField(labelWithString: "Name")
+    private let nameBox = TintedView()
+    let nameField = NSTextField()
+
+    private let keywordCaption = NSTextField(labelWithString: "Keyword (optional)")
+    private let keywordBox = TintedView()
+    let keywordField = NSTextField()
+
+    private let contentCaption = NSTextField(labelWithString: "Content")
+    private let contentBox = TintedView()
+    private let contentScroll = NSScrollView()
+    let contentTextView = SnippetTextView()
+    private let placeholderHelp = NSTextField(
+        labelWithString: "Placeholders: {{date}}, {{time}}, {{datetime}}, {{clipboard}}"
+    )
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupViews()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(editing: SnippetRecord?, prefilledName: String? = nil) {
+        if let editing {
+            headerTitle.stringValue = "Edit Snippet"
+            nameField.stringValue = editing.name
+            keywordField.stringValue = editing.keyword ?? ""
+            contentTextView.string = editing.content
+        } else {
+            headerTitle.stringValue = "New Snippet"
+            nameField.stringValue = prefilledName ?? ""
+            keywordField.stringValue = ""
+            contentTextView.string = ""
+        }
+    }
+
+    func refreshAppearance() {
+        nameBox.updateFill()
+        keywordBox.updateFill()
+        contentBox.updateFill()
+    }
+
+    private func setupViews() {
+        let styleInputBox: (TintedView) -> Void = { box in
+            box.translatesAutoresizingMaskIntoConstraints = false
+            box.layer?.cornerRadius = 8
+            box.layer?.cornerCurve = .continuous
+            box.layer?.borderWidth = 0.75
+            box.fillProvider = { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.04)
+            }
+            box.borderProvider = { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return NSColor.labelColor.withAlphaComponent(isDark ? 0.13 : 0.10)
+            }
+        }
+
+        let styleCaption: (NSTextField) -> Void = { label in
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.font = .systemFont(ofSize: 11, weight: .semibold)
+            label.textColor = .tertiaryLabelColor
+        }
+
+        headerIcon.translatesAutoresizingMaskIntoConstraints = false
+        headerIcon.image = NSImage(
+            systemSymbolName: "text.quote",
+            accessibilityDescription: "Snippet"
+        )?.withSymbolConfiguration(.init(pointSize: 14, weight: .semibold))
+        headerIcon.contentTintColor = .secondaryLabelColor
+
+        headerTitle.translatesAutoresizingMaskIntoConstraints = false
+        headerTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        headerTitle.textColor = .labelColor
+
+        headerSubtitle.translatesAutoresizingMaskIntoConstraints = false
+        headerSubtitle.font = .systemFont(ofSize: 11.5, weight: .regular)
+        headerSubtitle.textColor = .tertiaryLabelColor
+
+        styleCaption(nameCaption)
+        styleCaption(keywordCaption)
+        styleCaption(contentCaption)
+
+        styleInputBox(nameBox)
+        styleInputBox(keywordBox)
+        styleInputBox(contentBox)
+
+        nameField.translatesAutoresizingMaskIntoConstraints = false
+        nameField.isBordered = false
+        nameField.isBezeled = false
+        nameField.drawsBackground = false
+        nameField.focusRingType = .none
+        nameField.font = .systemFont(ofSize: 13.5, weight: .regular)
+        nameField.textColor = .labelColor
+        nameField.placeholderString = "Email sign-off"
+        nameField.delegate = self
+        nameBox.addSubview(nameField)
+
+        keywordField.translatesAutoresizingMaskIntoConstraints = false
+        keywordField.isBordered = false
+        keywordField.isBezeled = false
+        keywordField.drawsBackground = false
+        keywordField.focusRingType = .none
+        keywordField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        keywordField.textColor = .labelColor
+        keywordField.placeholderString = "sig"
+        keywordField.delegate = self
+        keywordBox.addSubview(keywordField)
+
+        contentTextView.isRichText = false
+        contentTextView.importsGraphics = false
+        contentTextView.allowsUndo = true
+        contentTextView.isAutomaticQuoteSubstitutionEnabled = false
+        contentTextView.isAutomaticDashSubstitutionEnabled = false
+        contentTextView.isAutomaticTextReplacementEnabled = false
+        contentTextView.isAutomaticSpellingCorrectionEnabled = false
+        contentTextView.drawsBackground = false
+        contentTextView.font = .systemFont(ofSize: 13, weight: .regular)
+        contentTextView.textColor = .labelColor
+        contentTextView.insertionPointColor = .labelColor
+        contentTextView.textContainerInset = NSSize(width: 8, height: 8)
+        contentTextView.isVerticallyResizable = true
+        contentTextView.isHorizontallyResizable = false
+        contentTextView.autoresizingMask = [.width]
+        contentTextView.textContainer?.widthTracksTextView = true
+        contentTextView.onCancel = { [weak self] in self?.onCancelRequested?() }
+        contentTextView.onBacktab = { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.keywordField)
+        }
+
+        contentScroll.translatesAutoresizingMaskIntoConstraints = false
+        contentScroll.documentView = contentTextView
+        contentScroll.drawsBackground = false
+        contentScroll.hasVerticalScroller = true
+        contentScroll.autohidesScrollers = true
+        contentScroll.borderType = .noBorder
+        contentBox.addSubview(contentScroll)
+
+        placeholderHelp.translatesAutoresizingMaskIntoConstraints = false
+        placeholderHelp.font = .systemFont(ofSize: 11, weight: .regular)
+        placeholderHelp.textColor = .tertiaryLabelColor
+
+        nameField.nextKeyView = keywordField
+        keywordField.nextKeyView = contentTextView
+        contentTextView.nextKeyView = nameField
+
+        addSubview(headerIcon)
+        addSubview(headerTitle)
+        addSubview(headerSubtitle)
+        addSubview(nameCaption)
+        addSubview(nameBox)
+        addSubview(keywordCaption)
+        addSubview(keywordBox)
+        addSubview(contentCaption)
+        addSubview(contentBox)
+        addSubview(placeholderHelp)
+
+        NSLayoutConstraint.activate([
+            headerIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            headerIcon.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            headerIcon.widthAnchor.constraint(equalToConstant: 18),
+            headerIcon.heightAnchor.constraint(equalToConstant: 18),
+
+            headerTitle.leadingAnchor.constraint(equalTo: headerIcon.trailingAnchor, constant: 8),
+            headerTitle.centerYAnchor.constraint(equalTo: headerIcon.centerYAnchor),
+
+            headerSubtitle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            headerSubtitle.centerYAnchor.constraint(equalTo: headerIcon.centerYAnchor),
+
+            nameCaption.topAnchor.constraint(equalTo: headerIcon.bottomAnchor, constant: 16),
+            nameCaption.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+
+            keywordCaption.centerYAnchor.constraint(equalTo: nameCaption.centerYAnchor),
+            keywordCaption.leadingAnchor.constraint(equalTo: keywordBox.leadingAnchor),
+
+            nameBox.topAnchor.constraint(equalTo: nameCaption.bottomAnchor, constant: 5),
+            nameBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            nameBox.heightAnchor.constraint(equalToConstant: 34),
+
+            keywordBox.topAnchor.constraint(equalTo: nameBox.topAnchor),
+            keywordBox.leadingAnchor.constraint(equalTo: nameBox.trailingAnchor, constant: 10),
+            keywordBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            keywordBox.widthAnchor.constraint(equalToConstant: 180),
+            keywordBox.heightAnchor.constraint(equalToConstant: 34),
+
+            nameField.leadingAnchor.constraint(equalTo: nameBox.leadingAnchor, constant: 10),
+            nameField.trailingAnchor.constraint(equalTo: nameBox.trailingAnchor, constant: -10),
+            nameField.centerYAnchor.constraint(equalTo: nameBox.centerYAnchor),
+
+            keywordField.leadingAnchor.constraint(equalTo: keywordBox.leadingAnchor, constant: 10),
+            keywordField.trailingAnchor.constraint(equalTo: keywordBox.trailingAnchor, constant: -10),
+            keywordField.centerYAnchor.constraint(equalTo: keywordBox.centerYAnchor),
+
+            contentCaption.topAnchor.constraint(equalTo: nameBox.bottomAnchor, constant: 12),
+            contentCaption.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+
+            contentBox.topAnchor.constraint(equalTo: contentCaption.bottomAnchor, constant: 5),
+            contentBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            contentBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            contentBox.heightAnchor.constraint(equalToConstant: 126),
+
+            contentScroll.topAnchor.constraint(equalTo: contentBox.topAnchor),
+            contentScroll.bottomAnchor.constraint(equalTo: contentBox.bottomAnchor),
+            contentScroll.leadingAnchor.constraint(equalTo: contentBox.leadingAnchor),
+            contentScroll.trailingAnchor.constraint(equalTo: contentBox.trailingAnchor),
+
+            placeholderHelp.topAnchor.constraint(equalTo: contentBox.bottomAnchor, constant: 7),
+            placeholderHelp.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            placeholderHelp.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+        ])
+    }
+
+    func control(
+        _ control: NSControl,
+        textView: NSTextView,
+        doCommandBy commandSelector: Selector
+    ) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            onCancelRequested?()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let flags = NSApp.currentEvent?.modifierFlags.intersection([.command, .option, .control, .shift]) ?? []
+            if flags.contains(.command) {
+                onSaveRequested?()
+            } else if control === nameField {
+                window?.makeFirstResponder(keywordField)
+            } else if control === keywordField {
+                window?.makeFirstResponder(contentTextView)
+            }
+            return true
+        }
+        return false
     }
 }
 
@@ -425,11 +725,20 @@ final class LauncherPanelController: NSObject,
     var onPrimaryAction: ((SearchResult) -> Void)?
     var onSecondaryAction: ((SearchResult) -> Void)?
     var onReloadRequested: (() -> Void)?
+    var onCreateSnippetRequested: (() -> Void)?
+    var onEditSnippetRequested: ((SearchResult) -> Void)?
+    var onDeleteSnippetRequested: ((SearchResult) -> Void)?
+    var onSaveSnippet: ((String?, String, String?, String) -> Void)?
+    var onDeleteEditingSnippet: ((String) -> Void)?
+    var onSelectionChanged: (() -> Void)?
     var onDismissed: (() -> Void)?
     var iconProvider: ((String) -> NSImage)?
 
     private let panel: NonActivatingPanel
     private let visualEffect = SurfaceEffectView()
+
+    // Search view hierarchy
+    private let searchContainer = NSView()
     private let searchIcon = NSImageView()
     private let searchField = NSTextField()
     private let modePillContainer = NSView()
@@ -439,18 +748,26 @@ final class LauncherPanelController: NSObject,
     private let scrollView = NSScrollView()
     private let tableView = NonFocusStealingTableView()
     private let emptyLabel = NSTextField(labelWithString: "No matching apps, snippets, or files")
+
+    // Inline snippet editor hierarchy
+    private let editorView = SnippetEditorView()
+
+    // Shared footer
     private let footer = TintedView()
     private let footerMark = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let actionsStack = NSStackView()
     private let primaryHint = ActionHintView()
     private let secondaryHint = ActionHintView()
+    private let tertiaryHint = ActionHintView()
 
     private var sectionHeaderHeightConstraint: NSLayoutConstraint!
     private var scrollHeightConstraint: NSLayoutConstraint!
     private var results: [SearchResult] = []
     private var sectionTitle: String?
     private var isSearchingFiles = false
+    private var isEditingSnippet = false
+    private var editingSnippetID: String?
     private var panelWidth: CGFloat = 640
     private var maxVisibleRows: Int = 8
     private var transientStatusResetWorkItem: DispatchWorkItem?
@@ -460,6 +777,7 @@ final class LauncherPanelController: NSObject,
     private let sectionBarHeight: CGFloat = 22
     private let rowHeight: CGFloat = 38
     private let footerHeight: CGFloat = 34
+    private let editorBodyHeight: CGFloat = 286
 
     var isVisible: Bool {
         panel.isVisible
@@ -495,29 +813,73 @@ final class LauncherPanelController: NSObject,
         panel.onMoveUp = { [weak self] in self?.moveSelection(by: -1) }
         panel.onMoveDown = { [weak self] in self?.moveSelection(by: 1) }
         panel.onCommandReturn = { [weak self] in
-            guard let self, let item = self.selectedResult() else { return }
-            self.onSecondaryAction?(item)
+            guard let self else { return }
+            if self.isEditingSnippet {
+                self.submitSnippetEditor()
+            } else if let item = self.selectedResult() {
+                self.onSecondaryAction?(item)
+            }
         }
         panel.onCommandReload = { [weak self] in
             self?.onReloadRequested?()
         }
+        panel.onCommandNewSnippet = { [weak self] in
+            self?.onCreateSnippetRequested?()
+        }
+        panel.onCommandEditSnippet = { [weak self] in
+            guard let self, let item = self.selectedResult(), item.kind == .snippet else { return }
+            self.onEditSnippetRequested?(item)
+        }
+        panel.onCommandDeleteSnippet = { [weak self] in
+            guard let self else { return }
+            if self.isEditingSnippet {
+                if let id = self.editingSnippetID {
+                    self.onDeleteEditingSnippet?(id)
+                }
+            } else if let item = self.selectedResult(), item.kind == .snippet {
+                self.onDeleteSnippetRequested?(item)
+            }
+        }
+        panel.onEscapeKey = { [weak self] in
+            guard let self else { return }
+            if self.isEditingSnippet {
+                self.exitSnippetEditor()
+            } else {
+                self.hide()
+            }
+        }
     }
 
     private func setupContent() {
+        let rootView = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        rootView.autoresizingMask = [.width, .height]
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = rootView
+
         visualEffect.translatesAutoresizingMaskIntoConstraints = false
         visualEffect.material = .hudWindow
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
+        visualEffect.maskImage = Self.roundedMaskImage(cornerRadius: 16)
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = 16
-        visualEffect.layer?.cornerCurve = .continuous
+        visualEffect.layer?.cornerCurve = .circular
         visualEffect.layer?.masksToBounds = true
-        visualEffect.layer?.borderWidth = 0.75
+        visualEffect.layer?.borderWidth = 0.5
         visualEffect.onAppearanceChanged = { [weak self] in
             self?.refreshSurfaceColors()
         }
 
-        panel.contentView = visualEffect
+        rootView.addSubview(visualEffect)
+        NSLayoutConstraint.activate([
+            visualEffect.topAnchor.constraint(equalTo: rootView.topAnchor),
+            visualEffect.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            visualEffect.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            visualEffect.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+        ])
+
+        searchContainer.translatesAutoresizingMaskIntoConstraints = false
 
         let searchHeader = NSView()
         searchHeader.translatesAutoresizingMaskIntoConstraints = false
@@ -595,6 +957,16 @@ final class LauncherPanelController: NSObject,
         emptyLabel.alignment = .center
         emptyLabel.isHidden = true
 
+        searchContainer.addSubview(searchHeader)
+        searchContainer.addSubview(sectionHeaderContainer)
+        searchContainer.addSubview(scrollView)
+        searchContainer.addSubview(emptyLabel)
+
+        editorView.translatesAutoresizingMaskIntoConstraints = false
+        editorView.isHidden = true
+        editorView.onSaveRequested = { [weak self] in self?.submitSnippetEditor() }
+        editorView.onCancelRequested = { [weak self] in self?.exitSnippetEditor() }
+
         footer.translatesAutoresizingMaskIntoConstraints = false
         footer.fillProvider = { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -617,9 +989,10 @@ final class LauncherPanelController: NSObject,
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
         actionsStack.orientation = .horizontal
         actionsStack.alignment = .centerY
-        actionsStack.spacing = 14
+        actionsStack.spacing = 12
         actionsStack.addArrangedSubview(primaryHint)
         actionsStack.addArrangedSubview(secondaryHint)
+        actionsStack.addArrangedSubview(tertiaryHint)
         actionsStack.setContentHuggingPriority(.required, for: .horizontal)
         actionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -627,19 +1000,27 @@ final class LauncherPanelController: NSObject,
         footer.addSubview(statusLabel)
         footer.addSubview(actionsStack)
 
-        visualEffect.addSubview(searchHeader)
-        visualEffect.addSubview(sectionHeaderContainer)
-        visualEffect.addSubview(scrollView)
-        visualEffect.addSubview(emptyLabel)
+        visualEffect.addSubview(searchContainer)
+        visualEffect.addSubview(editorView)
         visualEffect.addSubview(footer)
 
         sectionHeaderHeightConstraint = sectionHeaderContainer.heightAnchor.constraint(equalToConstant: 0)
         scrollHeightConstraint = scrollView.heightAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
-            searchHeader.topAnchor.constraint(equalTo: visualEffect.topAnchor),
-            searchHeader.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            searchHeader.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            searchContainer.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            searchContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            searchContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            searchContainer.bottomAnchor.constraint(equalTo: footer.topAnchor),
+
+            editorView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            editorView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            editorView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            editorView.bottomAnchor.constraint(equalTo: footer.topAnchor),
+
+            searchHeader.topAnchor.constraint(equalTo: searchContainer.topAnchor),
+            searchHeader.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
+            searchHeader.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor),
             searchHeader.heightAnchor.constraint(equalToConstant: searchBarHeight),
 
             searchIcon.leadingAnchor.constraint(equalTo: searchHeader.leadingAnchor, constant: 18),
@@ -660,22 +1041,21 @@ final class LauncherPanelController: NSObject,
             modePillContainer.centerYAnchor.constraint(equalTo: searchHeader.centerYAnchor),
 
             sectionHeaderContainer.topAnchor.constraint(equalTo: searchHeader.bottomAnchor),
-            sectionHeaderContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            sectionHeaderContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            sectionHeaderContainer.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
+            sectionHeaderContainer.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor),
             sectionHeaderHeightConstraint,
 
             sectionHeaderLabel.leadingAnchor.constraint(equalTo: sectionHeaderContainer.leadingAnchor, constant: 18),
             sectionHeaderLabel.bottomAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor, constant: -3),
 
             scrollView.topAnchor.constraint(equalTo: sectionHeaderContainer.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor),
             scrollHeightConstraint,
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor, constant: -2),
 
-            footer.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
             footer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
@@ -700,10 +1080,29 @@ final class LauncherPanelController: NSObject,
             let isDark = visualEffect.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             visualEffect.layer?.borderColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.14)
-                : NSColor.black.withAlphaComponent(0.10)).cgColor
+                : NSColor.black.withAlphaComponent(0.08)).cgColor
             modePillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
         }
+        editorView.refreshAppearance()
         footer.updateFill()
+    }
+
+    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edge = cornerRadius * 2 + 2
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(
+            top: cornerRadius,
+            left: cornerRadius,
+            bottom: cornerRadius,
+            right: cornerRadius
+        )
+        image.resizingMode = .stretch
+        return image
     }
 
     func applyAppearance(_ appearance: AppearanceConfig) {
@@ -731,6 +1130,7 @@ final class LauncherPanelController: NSObject,
         transientStatusResetWorkItem?.cancel()
         transientStatusResetWorkItem = nil
 
+        setEditorMode(active: false, editingID: nil)
         searchField.stringValue = ""
         modePillContainer.isHidden = true
         isSearchingFiles = false
@@ -741,9 +1141,75 @@ final class LauncherPanelController: NSObject,
         panel.makeFirstResponder(searchField)
     }
 
+    func showSnippetEditor(editing: SnippetRecord?, prefilledName: String? = nil) {
+        pendingHideWorkItem?.cancel()
+        pendingHideWorkItem = nil
+        transientStatusResetWorkItem?.cancel()
+        transientStatusResetWorkItem = nil
+
+        let wasVisible = panel.isVisible
+        editorView.configure(editing: editing, prefilledName: prefilledName)
+        setEditorMode(active: true, editingID: editing?.id)
+        refreshDefaultFooterHint()
+        updatePanelFrame(reposition: !wasVisible)
+
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        if editing == nil && (prefilledName?.isEmpty ?? true) {
+            panel.makeFirstResponder(editorView.nameField)
+        } else if editing == nil {
+            panel.makeFirstResponder(editorView.keywordField)
+        } else {
+            panel.makeFirstResponder(editorView.contentTextView)
+        }
+    }
+
+    func exitSnippetEditor(setQuery newQuery: String? = nil) {
+        guard isEditingSnippet else { return }
+        setEditorMode(active: false, editingID: nil)
+        if let newQuery {
+            searchField.stringValue = newQuery
+            modePillContainer.isHidden = !newQuery.trimmingCharacters(in: .whitespaces).hasPrefix(";")
+        }
+        onQueryChanged?(searchField.stringValue)
+        updatePanelFrame(reposition: false)
+        panel.makeFirstResponder(searchField)
+    }
+
+    private func setEditorMode(active: Bool, editingID: String?) {
+        isEditingSnippet = active
+        editingSnippetID = editingID
+        panel.isEditingSnippet = active
+        searchContainer.isHidden = active
+        editorView.isHidden = !active
+    }
+
+    private func submitSnippetEditor() {
+        let name = editorView.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keywordRaw = editorView.keywordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyword = keywordRaw.isEmpty ? nil : keywordRaw
+        let content = editorView.contentTextView.string
+
+        if name.isEmpty {
+            showTransientStatus("Enter a snippet name before saving", duration: 2.5)
+            panel.makeFirstResponder(editorView.nameField)
+            return
+        }
+        if content.isEmpty {
+            showTransientStatus("Enter snippet content before saving", duration: 2.5)
+            panel.makeFirstResponder(editorView.contentTextView)
+            return
+        }
+
+        onSaveSnippet?(editingSnippetID, name, keyword, content)
+    }
+
     func hide() {
         pendingHideWorkItem?.cancel()
         pendingHideWorkItem = nil
+        if isEditingSnippet {
+            setEditorMode(active: false, editingID: nil)
+        }
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         onDismissed?()
@@ -786,10 +1252,17 @@ final class LauncherPanelController: NSObject,
             emptyLabel.isHidden = true
         } else {
             tableView.deselectAll(nil)
-            emptyLabel.stringValue = searchingFiles
-                ? "Searching files…"
-                : "No matching apps, snippets, or files"
-            emptyLabel.isHidden = searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+            let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespaces)
+            if searchingFiles {
+                emptyLabel.stringValue = "Searching files…"
+            } else if trimmed.hasPrefix(";") {
+                emptyLabel.stringValue = trimmed == ";"
+                    ? "No snippets yet — press ⌘N to create one"
+                    : "No matching snippets — press ⌘N to create one"
+            } else {
+                emptyLabel.stringValue = "No matching apps, snippets, or files"
+            }
+            emptyLabel.isHidden = trimmed.isEmpty
         }
 
         if let title = sectionTitle, !results.isEmpty {
@@ -800,40 +1273,47 @@ final class LauncherPanelController: NSObject,
             sectionHeaderContainer.isHidden = true
         }
 
-        refreshDefaultFooterHint()
-        updatePanelFrame(reposition: false)
+        if !isEditingSnippet {
+            refreshDefaultFooterHint()
+            updatePanelFrame(reposition: false)
+        }
     }
 
     private func updatePanelFrame(reposition: Bool) {
         let screen = reposition ? activeScreen() : (panel.screen ?? activeScreen())
         let visibleFrame = screen.visibleFrame
-        let activeSectionHeight: CGFloat = (sectionTitle != nil && !results.isEmpty) ? sectionBarHeight : 0
-        sectionHeaderHeightConstraint.constant = activeSectionHeight
-
-        let chromeHeight = searchBarHeight + activeSectionHeight + footerHeight
+        let clampedWidth = min(panelWidth, visibleFrame.width - 32)
         let topAnchor = reposition
             ? visibleFrame.maxY - (visibleFrame.height * 0.21)
             : min(panel.frame.maxY, visibleFrame.maxY - 24)
-        let availableBelowTop = max(rowHeight * 3, topAnchor - visibleFrame.minY - 24 - chromeHeight)
-        let maxListHeight = min(availableBelowTop, visibleFrame.height * 0.72 - chromeHeight)
 
-        let queryNotEmpty = !searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
-        let visibleRows = min(results.count, maxVisibleRows)
-        let desiredListHeight: CGFloat
-        if visibleRows > 0 {
-            desiredListHeight = CGFloat(visibleRows) * rowHeight + 8
-        } else if queryNotEmpty {
-            desiredListHeight = 50
+        let totalHeight: CGFloat
+        if isEditingSnippet {
+            totalHeight = editorBodyHeight + footerHeight
         } else {
-            desiredListHeight = 0
+            let activeSectionHeight: CGFloat = (sectionTitle != nil && !results.isEmpty) ? sectionBarHeight : 0
+            sectionHeaderHeightConstraint.constant = activeSectionHeight
+
+            let chromeHeight = searchBarHeight + activeSectionHeight + footerHeight
+            let availableBelowTop = max(rowHeight * 3, topAnchor - visibleFrame.minY - 24 - chromeHeight)
+            let maxListHeight = min(availableBelowTop, visibleFrame.height * 0.72 - chromeHeight)
+
+            let queryNotEmpty = !searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+            let visibleRows = min(results.count, maxVisibleRows)
+            let desiredListHeight: CGFloat
+            if visibleRows > 0 {
+                desiredListHeight = CGFloat(visibleRows) * rowHeight + 8
+            } else if queryNotEmpty {
+                desiredListHeight = 50
+            } else {
+                desiredListHeight = 0
+            }
+
+            let clampedListHeight = min(desiredListHeight, max(0, maxListHeight))
+            scrollView.hasVerticalScroller = desiredListHeight > clampedListHeight + 1
+            scrollHeightConstraint.constant = clampedListHeight
+            totalHeight = chromeHeight + clampedListHeight
         }
-
-        let clampedListHeight = min(desiredListHeight, max(0, maxListHeight))
-        scrollView.hasVerticalScroller = desiredListHeight > clampedListHeight + 1
-        scrollHeightConstraint.constant = clampedListHeight
-
-        let totalHeight = chromeHeight + clampedListHeight
-        let clampedWidth = min(panelWidth, visibleFrame.width - 32)
 
         if reposition {
             let x = visibleFrame.midX - (clampedWidth / 2)
@@ -871,41 +1351,69 @@ final class LauncherPanelController: NSObject,
         let next = max(0, min(results.count - 1, (current < 0 ? 0 : current) + delta))
         tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
         tableView.scrollRowToVisible(next)
+        onSelectionChanged?()
         refreshDefaultFooterHint()
     }
 
     private func refreshDefaultFooterHint() {
         statusLabel.textColor = .tertiaryLabelColor
-        guard let item = selectedResult() else {
-            statusLabel.stringValue = isSearchingFiles ? "Searching files…" : "; for snippets"
-            primaryHint.isHidden = true
+
+        if isEditingSnippet {
+            statusLabel.stringValue = editingSnippetID == nil ? "New snippet" : "⌘⌫ Delete"
+            primaryHint.isHidden = false
+            primaryHint.configure(title: "Save", keys: ["⌘", "↵"])
             secondaryHint.isHidden = false
-            secondaryHint.configure(title: "Close", keys: ["esc"])
+            secondaryHint.configure(title: "Cancel", keys: ["esc"])
+            if editingSnippetID != nil {
+                tertiaryHint.isHidden = false
+                tertiaryHint.configure(title: "Delete", keys: ["⌘", "⌫"])
+            } else {
+                tertiaryHint.isHidden = true
+            }
             return
         }
 
-        statusLabel.stringValue = "; for snippets"
-        primaryHint.isHidden = false
-        secondaryHint.isHidden = false
+        guard let item = selectedResult() else {
+            statusLabel.stringValue = isSearchingFiles ? "Searching files…" : "; Snippets"
+            primaryHint.isHidden = false
+            primaryHint.configure(title: "New Snippet", keys: ["⌘", "N"])
+            secondaryHint.isHidden = false
+            secondaryHint.configure(title: "Close", keys: ["esc"])
+            tertiaryHint.isHidden = true
+            return
+        }
 
         switch item.kind {
         case .app:
+            statusLabel.stringValue = "; Snippets  ·  ⌘N New"
+            primaryHint.isHidden = false
             primaryHint.configure(
                 title: item.isRunning ? "Switch to App" : "Open App",
                 keys: ["↵"]
             )
+            secondaryHint.isHidden = false
             secondaryHint.configure(title: "Reveal", keys: ["⌘", "↵"])
+            tertiaryHint.isHidden = true
 
         case .snippet:
-            primaryHint.configure(title: "Paste Snippet", keys: ["↵"])
+            statusLabel.stringValue = "⌘N New  ·  ⌘⌫ Delete"
+            primaryHint.isHidden = false
+            primaryHint.configure(title: "Paste", keys: ["↵"])
+            secondaryHint.isHidden = false
             secondaryHint.configure(title: "Copy", keys: ["⌘", "↵"])
+            tertiaryHint.isHidden = false
+            tertiaryHint.configure(title: "Edit", keys: ["⌘", "E"])
 
         case .file:
+            statusLabel.stringValue = "; Snippets  ·  ⌘N New"
+            primaryHint.isHidden = false
             primaryHint.configure(
                 title: item.isDirectory ? "Open Folder" : "Open File",
                 keys: ["↵"]
             )
+            secondaryHint.isHidden = false
             secondaryHint.configure(title: "Reveal", keys: ["⌘", "↵"])
+            tertiaryHint.isHidden = true
         }
     }
 
@@ -985,6 +1493,7 @@ final class LauncherPanelController: NSObject,
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        onSelectionChanged?()
         refreshDefaultFooterHint()
     }
 }

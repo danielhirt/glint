@@ -1,7 +1,29 @@
 use glint_core::Engine;
 use glint_core::search::{AppEntry, FileEntry};
+use glint_core::snippets::SnippetPayload;
+use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+
+#[derive(Debug, Deserialize)]
+struct SnippetInput {
+    name: String,
+    #[serde(default)]
+    keyword: Option<String>,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SnippetMutationResponse {
+    ok: Option<SnippetPayload>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteMutationResponse {
+    deleted: bool,
+    error: Option<String>,
+}
 
 pub struct GlintEngine {
     inner: Engine,
@@ -221,6 +243,152 @@ pub unsafe extern "C" fn glint_engine_render_snippet(
         return ptr::null_mut();
     };
     string_to_c_char(rendered)
+}
+
+/// Returns the raw snippet definition identified by `snippet_id` as JSON, or null if not found.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `snippet_id` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_get_snippet_json(
+    engine: *const GlintEngine,
+    snippet_id: *const c_char,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let Some(id) = (unsafe { c_str_to_str(snippet_id) }) else {
+        return ptr::null_mut();
+    };
+    let Some(payload) = engine.inner.get_snippet_by_id(id) else {
+        return ptr::null_mut();
+    };
+    json_to_c_string(&payload)
+}
+
+/// Creates a new snippet from JSON `{"name", "keyword", "content"}` and persists it to disk.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `payload_json` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_create_snippet_json(
+    engine: *mut GlintEngine,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    let Some(raw) = (unsafe { c_str_to_str(payload_json) }) else {
+        return json_to_c_string(&SnippetMutationResponse {
+            ok: None,
+            error: Some("missing snippet payload".to_string()),
+        });
+    };
+    let input: SnippetInput = match serde_json::from_str(raw) {
+        Ok(input) => input,
+        Err(err) => {
+            return json_to_c_string(&SnippetMutationResponse {
+                ok: None,
+                error: Some(format!("invalid snippet payload: {err}")),
+            });
+        }
+    };
+    match engine
+        .inner
+        .create_snippet(input.name, input.keyword, input.content)
+    {
+        Ok(saved) => json_to_c_string(&SnippetMutationResponse {
+            ok: Some(saved),
+            error: None,
+        }),
+        Err(err) => json_to_c_string(&SnippetMutationResponse {
+            ok: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Updates an existing snippet identified by `snippet_id` and persists it to disk.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `snippet_id` and `payload_json` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_update_snippet_json(
+    engine: *mut GlintEngine,
+    snippet_id: *const c_char,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    let Some(id) = (unsafe { c_str_to_str(snippet_id) }) else {
+        return json_to_c_string(&SnippetMutationResponse {
+            ok: None,
+            error: Some("missing snippet id".to_string()),
+        });
+    };
+    let Some(raw) = (unsafe { c_str_to_str(payload_json) }) else {
+        return json_to_c_string(&SnippetMutationResponse {
+            ok: None,
+            error: Some("missing snippet payload".to_string()),
+        });
+    };
+    let input: SnippetInput = match serde_json::from_str(raw) {
+        Ok(input) => input,
+        Err(err) => {
+            return json_to_c_string(&SnippetMutationResponse {
+                ok: None,
+                error: Some(format!("invalid snippet payload: {err}")),
+            });
+        }
+    };
+    match engine
+        .inner
+        .update_snippet(id, input.name, input.keyword, input.content)
+    {
+        Ok(saved) => json_to_c_string(&SnippetMutationResponse {
+            ok: Some(saved),
+            error: None,
+        }),
+        Err(err) => json_to_c_string(&SnippetMutationResponse {
+            ok: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Deletes the snippet identified by `snippet_id` and persists the updated file to disk.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `snippet_id` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_delete_snippet_json(
+    engine: *mut GlintEngine,
+    snippet_id: *const c_char,
+) -> *mut c_char {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    let Some(id) = (unsafe { c_str_to_str(snippet_id) }) else {
+        return json_to_c_string(&DeleteMutationResponse {
+            deleted: false,
+            error: Some("missing snippet id".to_string()),
+        });
+    };
+    match engine.inner.delete_snippet(id) {
+        Ok(deleted) => json_to_c_string(&DeleteMutationResponse {
+            deleted,
+            error: None,
+        }),
+        Err(err) => json_to_c_string(&DeleteMutationResponse {
+            deleted: false,
+            error: Some(err),
+        }),
+    }
 }
 
 /// Resolves effective application search directories from config or `defaults_json`.

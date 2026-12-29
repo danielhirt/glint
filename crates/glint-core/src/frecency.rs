@@ -119,6 +119,24 @@ impl FrecencyStore {
         }
     }
 
+    pub fn rename_id(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id == new_id {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(rec) = self.entries.remove(old_id) {
+            self.entries.entry(new_id.to_string()).or_insert(rec);
+            changed = true;
+        }
+        for picks in self.query_picks.values_mut() {
+            if let Some(rec) = picks.remove(old_id) {
+                picks.entry(new_id.to_string()).or_insert(rec);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn prune_query_picks(&mut self) {
         if self.query_picks.len() <= MAX_STORED_QUERIES {
             return;

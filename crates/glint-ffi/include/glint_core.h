@@ -35,6 +35,23 @@ char *glint_engine_render_snippet(
     const char *snippet_id,
     const char *clipboard_utf8
 );
+char *glint_engine_get_snippet_json(
+    const GlintEngine *engine,
+    const char *snippet_id
+);
+char *glint_engine_create_snippet_json(
+    GlintEngine *engine,
+    const char *payload_json
+);
+char *glint_engine_update_snippet_json(
+    GlintEngine *engine,
+    const char *snippet_id,
+    const char *payload_json
+);
+char *glint_engine_delete_snippet_json(
+    GlintEngine *engine,
+    const char *snippet_id
+);
 char *glint_engine_effective_app_dirs_json(
     const GlintEngine *engine,
     const char *defaults_json

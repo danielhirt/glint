@@ -15,6 +15,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentFallbackMode: FallbackMode = .files
     private var currentMaxResults: Int = 8
     private var previousApp: NSRunningApplication?
+    private var pendingDeleteSnippetID: String?
+    private var pendingDeleteResetWorkItem: DispatchWorkItem?
     private var activationObserver: NSObjectProtocol?
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
@@ -93,22 +95,53 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         panelController.onQueryChanged = { [weak self] query in
+            self?.clearPendingDelete()
             self?.handleQueryChanged(query)
         }
 
+        panelController.onSelectionChanged = { [weak self] in
+            self?.clearPendingDelete()
+        }
+
         panelController.onPrimaryAction = { [weak self] result in
+            self?.clearPendingDelete()
             self?.executePrimary(result)
         }
 
         panelController.onSecondaryAction = { [weak self] result in
+            self?.clearPendingDelete()
             self?.executeSecondary(result)
         }
 
         panelController.onReloadRequested = { [weak self] in
+            self?.clearPendingDelete()
             self?.reloadAll(showStatus: true)
         }
 
+        panelController.onCreateSnippetRequested = { [weak self] in
+            self?.openNewSnippetEditor()
+        }
+
+        panelController.onEditSnippetRequested = { [weak self] result in
+            self?.openEditSnippetEditor(for: result)
+        }
+
+        panelController.onDeleteSnippetRequested = { [weak self] result in
+            self?.requestDeleteSnippet(id: result.id, name: result.title, fromEditor: false)
+        }
+
+        panelController.onSaveSnippet = { [weak self] editingID, name, keyword, content in
+            self?.saveSnippet(editingID: editingID, name: name, keyword: keyword, content: content)
+        }
+
+        panelController.onDeleteEditingSnippet = { [weak self] snippetID in
+            guard let self else { return }
+            let name = self.core.getSnippet(id: snippetID)?.name ?? "snippet"
+            self.requestDeleteSnippet(id: snippetID, name: name, fromEditor: true)
+        }
+
         panelController.onDismissed = { [weak self] in
+            self?.clearPendingDelete()
             self?.fileSearch.cancel()
         }
     }
@@ -162,6 +195,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 keyEquivalent: ""
             )
             menu.addItem(
+                withTitle: "New Snippet…",
+                action: #selector(menuNewSnippet),
+                keyEquivalent: "n"
+            )
+            menu.addItem(
                 withTitle: "Reload Config & Apps",
                 action: #selector(menuReload),
                 keyEquivalent: "r"
@@ -198,6 +236,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openPanel() {
+        clearPendingDelete()
         fileSearch.cancel()
 
         let front = NSWorkspace.shared.frontmostApplication
@@ -218,6 +257,102 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let warning = combinedWarning(coreWarning: report.warning ?? snapshot.warning) {
             panelController.showTransientStatus("Warning: \(warning)", duration: 4.5)
         }
+    }
+
+    private func openNewSnippetEditor() {
+        clearPendingDelete()
+        fileSearch.cancel()
+
+        let report = core.reloadIfChanged()
+        let snapshot = core.configSnapshot()
+        applySnapshot(snapshot, forceAppRescan: report.configReloaded)
+
+        // If the user typed `;something` with no match, prefill that text as the new snippet name.
+        var prefilled: String?
+        if panelController.isVisible {
+            let trimmed = panelController.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(";") {
+                let candidate = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                if !candidate.isEmpty {
+                    prefilled = candidate
+                }
+            }
+        }
+        panelController.showSnippetEditor(editing: nil, prefilledName: prefilled)
+    }
+
+    private func openEditSnippetEditor(for result: SearchResult) {
+        clearPendingDelete()
+        fileSearch.cancel()
+
+        guard let record = core.getSnippet(id: result.id) else {
+            panelController.showTransientStatus("Snippet not found", duration: 2.0)
+            return
+        }
+        panelController.showSnippetEditor(editing: record)
+    }
+
+    private func saveSnippet(editingID: String?, name: String, keyword: String?, content: String) {
+        clearPendingDelete()
+        let result: Result<SnippetRecord, CoreError>
+        if let editingID {
+            result = core.updateSnippet(id: editingID, name: name, keyword: keyword, content: content)
+        } else {
+            result = core.createSnippet(name: name, keyword: keyword, content: content)
+        }
+
+        switch result {
+        case .success(let saved):
+            let wasEmptyQuery = panelController.currentQuery
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+            // When creating from an empty search field, switch to `;` so the new snippet is immediately visible.
+            let nextQuery: String? = (editingID == nil && wasEmptyQuery) ? ";" : nil
+            panelController.exitSnippetEditor(setQuery: nextQuery)
+            let verb = editingID == nil ? "Created" : "Saved"
+            panelController.showTransientStatus("\(verb) '\(saved.name)'", duration: 2.2)
+
+        case .failure(let error):
+            panelController.showTransientStatus("Save failed: \(error.message)", duration: 3.5)
+        }
+    }
+
+    private func requestDeleteSnippet(id: String, name: String, fromEditor: Bool) {
+        if pendingDeleteSnippetID == id {
+            clearPendingDelete()
+            switch core.deleteSnippet(id: id) {
+            case .success(true):
+                if fromEditor {
+                    panelController.exitSnippetEditor()
+                } else {
+                    handleQueryChanged(panelController.currentQuery)
+                }
+                panelController.showTransientStatus("Deleted '\(name)'", duration: 2.2)
+
+            case .success(false):
+                panelController.showTransientStatus("Snippet already removed", duration: 2.0)
+
+            case .failure(let error):
+                panelController.showTransientStatus("Delete failed: \(error.message)", duration: 3.5)
+            }
+            return
+        }
+
+        pendingDeleteSnippetID = id
+        pendingDeleteResetWorkItem?.cancel()
+        panelController.showTransientStatus("Press ⌘⌫ again to delete '\(name)'", duration: 3.0)
+        let reset = DispatchWorkItem { [weak self] in
+            self?.pendingDeleteSnippetID = nil
+            self?.pendingDeleteResetWorkItem = nil
+        }
+        pendingDeleteResetWorkItem = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: reset)
+    }
+
+    private func clearPendingDelete() {
+        pendingDeleteSnippetID = nil
+        pendingDeleteResetWorkItem?.cancel()
+        pendingDeleteResetWorkItem = nil
     }
 
     private func handleQueryChanged(_ query: String) {
@@ -346,6 +481,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenGlint() {
         openPanel()
+    }
+
+    @objc private func menuNewSnippet() {
+        openNewSnippetEditor()
     }
 
     @objc private func menuReload() {

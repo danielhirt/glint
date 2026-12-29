@@ -1,6 +1,11 @@
 import CGlintCore
 import Foundation
 
+struct CoreError: Error, LocalizedError, Equatable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 enum ThemeOption: String, Decodable {
     case system
     case dark
@@ -156,6 +161,29 @@ struct SearchResult: Decodable, Equatable {
     }
 }
 
+struct SnippetRecord: Decodable, Equatable {
+    let id: String
+    let name: String
+    let keyword: String?
+    let content: String
+}
+
+private struct SnippetInputPayload: Encodable {
+    let name: String
+    let keyword: String?
+    let content: String
+}
+
+private struct SnippetMutationResponse: Decodable {
+    let ok: SnippetRecord?
+    let error: String?
+}
+
+private struct DeleteMutationResponse: Decodable {
+    let deleted: Bool
+    let error: String?
+}
+
 @MainActor
 final class CoreBridge {
     nonisolated(unsafe) private let handle: OpaquePointer
@@ -273,6 +301,80 @@ final class CoreBridge {
             }
             return takeString(glint_engine_render_snippet(handle, idPtr, nil))
         }
+    }
+
+    func getSnippet(id: String) -> SnippetRecord? {
+        let raw: String? = id.withCString { idPtr in
+            takeString(glint_engine_get_snippet_json(handle, idPtr))
+        }
+        guard let raw, let data = raw.data(using: .utf8) else { return nil }
+        return try? decoder.decode(SnippetRecord.self, from: data)
+    }
+
+    func createSnippet(
+        name: String,
+        keyword: String?,
+        content: String
+    ) -> Result<SnippetRecord, CoreError> {
+        let payload = SnippetInputPayload(name: name, keyword: keyword, content: content)
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return .failure(CoreError(message: "Failed to encode snippet"))
+        }
+        let raw: String? = json.withCString { ptr in
+            takeString(glint_engine_create_snippet_json(handle, ptr))
+        }
+        return decodeSnippetMutation(raw)
+    }
+
+    func updateSnippet(
+        id: String,
+        name: String,
+        keyword: String?,
+        content: String
+    ) -> Result<SnippetRecord, CoreError> {
+        let payload = SnippetInputPayload(name: name, keyword: keyword, content: content)
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return .failure(CoreError(message: "Failed to encode snippet"))
+        }
+        let raw: String? = id.withCString { idPtr in
+            json.withCString { payloadPtr in
+                takeString(glint_engine_update_snippet_json(handle, idPtr, payloadPtr))
+            }
+        }
+        return decodeSnippetMutation(raw)
+    }
+
+    func deleteSnippet(id: String) -> Result<Bool, CoreError> {
+        let raw: String? = id.withCString { idPtr in
+            takeString(glint_engine_delete_snippet_json(handle, idPtr))
+        }
+        guard let raw,
+              let data = raw.data(using: .utf8),
+              let response = try? decoder.decode(DeleteMutationResponse.self, from: data)
+        else {
+            return .failure(CoreError(message: "Failed to delete snippet"))
+        }
+        if let err = response.error {
+            return .failure(CoreError(message: err))
+        }
+        return .success(response.deleted)
+    }
+
+    private func decodeSnippetMutation(_ raw: String?) -> Result<SnippetRecord, CoreError> {
+        guard let raw,
+              let data = raw.data(using: .utf8),
+              let response = try? decoder.decode(SnippetMutationResponse.self, from: data)
+        else {
+            return .failure(CoreError(message: "Failed to save snippet"))
+        }
+        if let saved = response.ok {
+            return .success(saved)
+        }
+        return .failure(CoreError(message: response.error ?? "Failed to save snippet"))
     }
 
     func effectiveAppDirs(defaults: [String]) -> [String] {
