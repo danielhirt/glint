@@ -36,7 +36,7 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
    make run
    ```
 
-To remove build outputs, run `make clean`. To check formatting and lints, run `make lint`. If you want Glint in `/Applications`, copy `build/Glint.app` there yourself.
+To remove build outputs, run `make clean`. To check formatting and lints, run `make lint`. To install or update `/Applications/Glint.app` and launch it from there, run `make install`.
 
 ## Keyboard controls
 

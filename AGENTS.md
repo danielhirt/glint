@@ -29,6 +29,7 @@ Put new logic in `glint-core` whenever it doesn't directly touch AppKit, Carbon,
 - Build the Rust staticlib and Swift binary: `make build`
 - Build and sign `build/Glint.app`: `make app`
 - Build and launch locally (replacing any running instance): `make run`
+- Build, copy to `/Applications/Glint.app`, and launch: `make install`
 - Clean build outputs: `make clean`
 
 ## Conventions

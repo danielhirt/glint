@@ -1,8 +1,9 @@
 APP_BUNDLE := build/Glint.app
+INSTALL_DIR ?= /Applications
 MACOSX_DEPLOYMENT_TARGET ?= 13.0
 CODESIGN_IDENTITY ?= -
 
-.PHONY: test lint build core app run clean
+.PHONY: test lint build core app run install clean
 
 test: core
 	cargo test --workspace
@@ -35,6 +36,18 @@ run: app
 		done; \
 	fi
 	open -n "$(APP_BUNDLE)"
+
+install: app
+	@set -euo pipefail; \
+	if pkill -x Glint 2>/dev/null; then \
+		for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+			pgrep -x Glint >/dev/null 2>&1 || break; \
+			sleep 0.1; \
+		done; \
+	fi; \
+	rm -rf "$(INSTALL_DIR)/Glint.app"; \
+	cp -R "$(APP_BUNDLE)" "$(INSTALL_DIR)/Glint.app"
+	open -n "$(INSTALL_DIR)/Glint.app"
 
 clean:
 	cargo clean
