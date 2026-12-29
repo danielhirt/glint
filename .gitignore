@@ -1,0 +1,16 @@
+# Rust
+/target/
+
+# Swift / Xcode
+/macos/.build/
+/macos/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+
+# Local app bundle output
+/build/
+
+# macOS
+.DS_Store
+*.swp
+*~

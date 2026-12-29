@@ -1,0 +1,129 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// 7-day half-life in seconds.
+const HALF_LIFE_SECS: f64 = 7.0 * 86_400.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageRecord {
+    pub count: u64,
+    pub score: f64,
+    pub last_used: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct FrecencyStore {
+    #[serde(default)]
+    pub entries: HashMap<String, UsageRecord>,
+}
+
+impl FrecencyStore {
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("frecency.json"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, encoded)?;
+        fs::rename(tmp_path, path)?;
+        Ok(())
+    }
+
+    pub fn record_at(&mut self, id: &str, now_secs: i64) {
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert(UsageRecord {
+                count: 0,
+                score: 0.0,
+                last_used: now_secs,
+            });
+        let decayed = decay(entry.score, (now_secs - entry.last_used).max(0));
+        entry.count = entry.count.saturating_add(1);
+        entry.score = decayed + 1.0;
+        entry.last_used = now_secs;
+    }
+
+    pub fn score_at(&self, id: &str, now_secs: i64) -> f64 {
+        match self.entries.get(id) {
+            Some(record) => decay(record.score, (now_secs - record.last_used).max(0)),
+            None => 0.0,
+        }
+    }
+}
+
+fn decay(score: f64, elapsed_secs: i64) -> f64 {
+    if score <= 0.0 {
+        return 0.0;
+    }
+    score * 0.5_f64.powf(elapsed_secs as f64 / HALF_LIFE_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn halves_score_every_seven_days() {
+        let mut store = FrecencyStore::default();
+        let t0 = 1_700_000_000;
+        store.record_at("app:safari", t0);
+        assert!((store.score_at("app:safari", t0) - 1.0).abs() < 1e-6);
+
+        let seven_days = 7 * 86_400;
+        assert!((store.score_at("app:safari", t0 + seven_days) - 0.5).abs() < 1e-6);
+        assert!((store.score_at("app:safari", t0 + 2 * seven_days) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recent_uses_outrank_stale_uses() {
+        let mut store = FrecencyStore::default();
+        let t0 = 1_700_000_000;
+        for _ in 0..5 {
+            store.record_at("old", t0);
+        }
+        let now = t0 + 35 * 86_400; // 5 half-lives later -> 5 / 32 = 0.156
+        store.record_at("recent", now);
+        assert!(store.score_at("recent", now) > store.score_at("old", now));
+    }
+
+    #[test]
+    fn round_trips_json_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("glint-frecency-test-{nanos}"));
+        let path = dir.join("frecency.json");
+
+        let mut store = FrecencyStore::default();
+        store.record_at("app:terminal", 1_700_000_000);
+        store.save_to(&path).unwrap();
+
+        let loaded = FrecencyStore::load_from(&path);
+        assert_eq!(loaded, store);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

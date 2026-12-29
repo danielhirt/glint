@@ -1,0 +1,4 @@
+module CGlintCore {
+    header "../../../crates/glint-ffi/include/glint_core.h"
+    export *
+}

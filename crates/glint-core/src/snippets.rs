@@ -1,0 +1,192 @@
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Snippet {
+    pub name: String,
+    #[serde(default)]
+    pub keyword: Option<String>,
+    pub content: String,
+}
+
+impl Snippet {
+    pub fn stable_id(&self, index: usize) -> String {
+        if let Some(kw) = self
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("snippet:kw:{}", kw.to_lowercase());
+        }
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return format!("snippet:name:{}", name.to_lowercase());
+        }
+        format!("snippet:idx:{index}")
+    }
+
+    pub fn normalized_keyword(&self) -> Option<&str> {
+        self.keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn preview(&self) -> String {
+        let mut out = String::new();
+        let mut prev_space = false;
+        let mut count = 0usize;
+        for ch in self.content.trim().chars() {
+            let mapped = if ch.is_whitespace() { ' ' } else { ch };
+            if mapped == ' ' {
+                if prev_space {
+                    continue;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+            if count >= 72 {
+                out.push('…');
+                break;
+            }
+            out.push(mapped);
+            count += 1;
+        }
+        out
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SnippetsFile {
+    #[serde(default, alias = "snippets")]
+    snippet: Vec<Snippet>,
+}
+
+pub fn load_snippets(path: &Path) -> Result<Vec<Snippet>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let parsed: SnippetsFile = toml::from_str(&raw)
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    Ok(parsed.snippet)
+}
+
+pub struct RenderContext<'a> {
+    pub clipboard: Option<&'a str>,
+    pub now: DateTime<Local>,
+}
+
+impl<'a> RenderContext<'a> {
+    pub fn now_with_clipboard(clipboard: Option<&'a str>) -> Self {
+        Self {
+            clipboard,
+            now: Local::now(),
+        }
+    }
+}
+
+/// Expands built-in placeholders in a single pass so clipboard contents are never re-expanded.
+/// Supported placeholders: `{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`.
+pub fn render_snippet(template: &str, ctx: &RenderContext<'_>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+
+        let token = after_open[..end].trim();
+        match token {
+            "date" => out.push_str(&ctx.now.format("%Y-%m-%d").to_string()),
+            "time" => out.push_str(&ctx.now.format("%H:%M").to_string()),
+            "datetime" => out.push_str(&ctx.now.format("%Y-%m-%d %H:%M").to_string()),
+            "clipboard" => {
+                if let Some(clip) = ctx.clipboard {
+                    out.push_str(clip);
+                }
+            }
+            _ => {
+                // Leave unknown tokens intact.
+                out.push_str(&rest[start..start + 2 + end + 2]);
+            }
+        }
+
+        rest = &after_open[end + 2..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::env;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn loads_toml_snippets() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("glint-snippets-test-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snippets.toml");
+
+        fs::write(
+            &path,
+            r#"
+[[snippet]]
+name = "Sign-off"
+keyword = "sig"
+content = """
+Best,
+Daniel"""
+
+[[snippet]]
+name = "ISO Date"
+content = "{{date}}"
+"#,
+        )
+        .unwrap();
+
+        let snippets = load_snippets(&path).unwrap();
+        assert_eq!(snippets.len(), 2);
+        assert_eq!(snippets[0].name, "Sign-off");
+        assert_eq!(snippets[0].normalized_keyword(), Some("sig"));
+        assert_eq!(snippets[0].content, "Best,\nDaniel");
+        assert_eq!(snippets[0].preview(), "Best, Daniel");
+        assert_eq!(snippets[1].normalized_keyword(), None);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renders_placeholders_without_reexpanding_clipboard() {
+        let now = Local.with_ymd_and_hms(2026, 12, 29, 14, 5, 0).unwrap();
+        let ctx = RenderContext {
+            clipboard: Some("literal {{date}} text"),
+            now,
+        };
+        let rendered = render_snippet(
+            "Date={{date}} Time={{time}} Full={{datetime}} Clip={{clipboard}} Unknown={{foo}}",
+            &ctx,
+        );
+        assert_eq!(
+            rendered,
+            "Date=2026-12-29 Time=14:05 Full=2026-12-29 14:05 Clip=literal {{date}} text Unknown={{foo}}"
+        );
+    }
+}
