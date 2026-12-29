@@ -5,11 +5,11 @@ pub mod fuzzy;
 pub mod search;
 pub mod snippets;
 
-use actions::{ActionRegistry, SystemAction};
+use actions::{ActionRegistry, IndexedAction, SystemAction};
 use chrono::Local;
 use config::{Config, HotkeySpec, Paths};
-use frecency::FrecencyStore;
-use search::{AppEntry, FileEntry, SearchResult, rank_file_results, search_items};
+use frecency::{AsyncFrecencyWriter, FrecencyStore};
+use search::{AppEntry, FileEntry, IndexedApp, SearchResult, rank_file_results, search_indexed};
 use serde::Serialize;
 use snippets::{
     IndexedSnippet, RenderContext, Snippet, SnippetPayload, index_snippets, load_snippets,
@@ -40,11 +40,14 @@ pub struct ResolvedConfigSnapshot {
 pub struct Engine {
     paths: Paths,
     config: Config,
-    apps: Vec<AppEntry>,
+    apps: Vec<IndexedApp>,
+    extra_running_apps: Vec<IndexedApp>,
     snippets: Vec<IndexedSnippet>,
     actions: ActionRegistry,
     supported_action_keys: Option<HashSet<String>>,
+    cached_active_actions: Vec<IndexedAction>,
     frecency: FrecencyStore,
+    frecency_writer: AsyncFrecencyWriter,
     recent_activations: HashMap<String, i64>,
     frontmost_app_id: Option<String>,
     config_mtime: Option<SystemTime>,
@@ -77,14 +80,20 @@ impl Engine {
         let (frecency, frecency_warning) =
             FrecencyStore::load_from_with_warning(&paths.frecency_file());
 
+        let actions = ActionRegistry::builtin();
+        let cached_active_actions = build_active_actions(&actions, None);
+
         Self {
             paths,
             config,
             apps: Vec::new(),
+            extra_running_apps: Vec::new(),
             snippets,
-            actions: ActionRegistry::builtin(),
+            actions,
             supported_action_keys: None,
+            cached_active_actions,
             frecency,
+            frecency_writer: AsyncFrecencyWriter::new(),
             recent_activations: HashMap::new(),
             frontmost_app_id: None,
             config_mtime,
@@ -104,10 +113,15 @@ impl Engine {
     }
 
     pub fn active_warning(&self) -> Option<String> {
+        let frecency_warning = if self.frecency_writer.has_succeeded_write() {
+            None
+        } else {
+            self.frecency_warning.as_deref()
+        };
         let parts: Vec<&str> = [
             self.config_warning.as_deref(),
             self.snippets_warning.as_deref(),
-            self.frecency_warning.as_deref(),
+            frecency_warning,
         ]
         .into_iter()
         .flatten()
@@ -145,7 +159,38 @@ impl Engine {
     }
 
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
-        self.apps = apps;
+        self.apps = apps.into_iter().map(IndexedApp::from_entry).collect();
+        self.extra_running_apps.clear();
+    }
+
+    /// Updates running state in-place across indexed apps without re-folding the full catalog,
+    /// and replaces any extra running apps outside configured `app_dirs`.
+    pub fn set_running_apps(
+        &mut self,
+        running_ids: &HashSet<String>,
+        extra_running: Vec<AppEntry>,
+    ) {
+        let mut known_ids: HashSet<&str> = HashSet::with_capacity(self.apps.len());
+        let mut known_paths: HashSet<&str> = HashSet::with_capacity(self.apps.len());
+        for indexed in &mut self.apps {
+            indexed.entry.is_running = running_ids.contains(&indexed.entry.id);
+            known_ids.insert(&indexed.entry.id);
+            known_paths.insert(&indexed.entry.path);
+        }
+
+        let mut extras = Vec::with_capacity(extra_running.len());
+        let mut seen_extra_paths: HashSet<String> = HashSet::with_capacity(extra_running.len());
+        for mut entry in extra_running {
+            if known_ids.contains(entry.id.as_str())
+                || known_paths.contains(entry.path.as_str())
+                || !seen_extra_paths.insert(entry.path.clone())
+            {
+                continue;
+            }
+            entry.is_running = true;
+            extras.push(IndexedApp::from_entry(entry));
+        }
+        self.extra_running_apps = extras;
     }
 
     pub fn record_activation(&mut self, app_id: &str) {
@@ -161,6 +206,13 @@ impl Engine {
         &self.snippets
     }
 
+    pub fn snippet_uses_clipboard(&self, snippet_id: &str) -> bool {
+        self.snippets
+            .iter()
+            .find(|s| s.id == snippet_id)
+            .is_some_and(IndexedSnippet::uses_clipboard)
+    }
+
     pub fn actions(&self) -> &[SystemAction] {
         self.actions.actions()
     }
@@ -172,10 +224,14 @@ impl Engine {
     /// Limits searchable system actions to the keys supported by the active platform host.
     pub fn set_supported_action_keys(&mut self, keys: Vec<String>) {
         self.supported_action_keys = Some(keys.into_iter().collect());
+        self.cached_active_actions =
+            build_active_actions(&self.actions, self.supported_action_keys.as_ref());
     }
 
     pub fn register_action(&mut self, action: SystemAction) {
         self.actions.register(action);
+        self.cached_active_actions =
+            build_active_actions(&self.actions, self.supported_action_keys.as_ref());
     }
 
     pub fn get_action_by_id(&self, id: &str) -> Option<&SystemAction> {
@@ -239,25 +295,12 @@ impl Engine {
 
     pub fn search(&self, query: &str, limit: Option<usize>) -> Vec<SearchResult> {
         let max = limit.unwrap_or(self.config.appearance.max_results);
-        let filtered_actions: Vec<SystemAction>;
-        let active_actions: &[SystemAction] = match &self.supported_action_keys {
-            Some(supported) => {
-                filtered_actions = self
-                    .actions
-                    .actions()
-                    .iter()
-                    .filter(|a| supported.contains(&a.action_key))
-                    .cloned()
-                    .collect();
-                &filtered_actions
-            }
-            None => self.actions.actions(),
-        };
-        search_items(
+        search_indexed(
             query,
             &self.apps,
+            &self.extra_running_apps,
             &self.snippets,
-            active_actions,
+            &self.cached_active_actions,
             &self.frecency,
             &self.recent_activations,
             self.frontmost_app_id.as_deref(),
@@ -283,9 +326,29 @@ impl Engine {
     pub fn record_use_with_query(&mut self, item_id: &str, query: Option<&str>) {
         self.frecency
             .record_with_query_at(item_id, query, now_unix_secs());
+        self.frecency_writer.flush();
         if self.frecency.save_to(&self.paths.frecency_file()).is_ok() {
             self.frecency_warning = None;
         }
+    }
+
+    /// Updates frecency in memory immediately and persists `frecency.json` on a background
+    /// coalescing writer thread so action execution never blocks on disk I/O.
+    pub fn record_use_async(&mut self, item_id: &str) {
+        self.record_use_with_query_async(item_id, None);
+    }
+
+    pub fn record_use_with_query_async(&mut self, item_id: &str, query: Option<&str>) {
+        self.frecency
+            .record_with_query_at(item_id, query, now_unix_secs());
+        if let Ok(encoded) = self.frecency.to_json() {
+            self.frecency_writer
+                .enqueue(self.paths.frecency_file(), encoded);
+        }
+    }
+
+    pub fn flush_frecency(&self) {
+        self.frecency_writer.flush();
     }
 
     pub fn render_snippet_by_id(
@@ -353,6 +416,7 @@ impl Engine {
 
         let payload = SnippetPayload::from(&self.snippets[pos]);
         if self.frecency.rename_id(snippet_id, &payload.id) {
+            self.frecency_writer.flush();
             let _ = self.frecency.save_to(&self.paths.frecency_file());
         }
         Ok(payload)
@@ -373,6 +437,19 @@ impl Engine {
         self.snippets_warning = None;
         Ok(true)
     }
+}
+
+fn build_active_actions(
+    registry: &ActionRegistry,
+    supported: Option<&HashSet<String>>,
+) -> Vec<IndexedAction> {
+    registry
+        .actions()
+        .iter()
+        .filter(|a| supported.is_none_or(|keys| keys.contains(&a.action_key)))
+        .cloned()
+        .map(IndexedAction::from_action)
+        .collect()
 }
 
 fn join_warnings(warnings: &[String]) -> Option<String> {
@@ -447,6 +524,7 @@ content = "Hello {{clipboard}}!"
         let res = engine.search("hi", None);
         assert_eq!(res[0].title, "Greeting");
         let greeting_id = res[0].id.clone();
+        assert!(engine.snippet_uses_clipboard(&greeting_id));
 
         fs::write(
             paths.default_snippets_file(),
@@ -465,6 +543,7 @@ content = "Hello {{clipboard}}!"
         .unwrap();
         let report = engine.force_reload();
         assert!(report.snippets_reloaded);
+        assert!(!engine.snippet_uses_clipboard("snippet:kw:first"));
         assert_eq!(
             engine.render_snippet_by_id(&greeting_id, Some("world")),
             Some("Hello world!".to_string())
@@ -492,6 +571,68 @@ content = "Hello {{clipboard}}!"
                 .query_score_at("n", "com.apple.Notes", now_unix_secs())
                 > 0.5
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_updates_running_apps_in_place_and_tracks_extras() {
+        let (root, paths) = temp_paths("running-apps");
+        let mut engine = Engine::new(paths);
+        engine.set_apps(vec![
+            AppEntry {
+                id: "app:/Applications/Safari.app".into(),
+                name: "Safari".into(),
+                path: "/Applications/Safari.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+            AppEntry {
+                id: "app:/System/Applications/Notes.app".into(),
+                name: "Notes".into(),
+                path: "/System/Applications/Notes.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+        ]);
+
+        let running_ids: HashSet<String> = ["app:/System/Applications/Notes.app".to_string()]
+            .into_iter()
+            .collect();
+        engine.set_running_apps(
+            &running_ids,
+            vec![
+                // Duplicate of an already-indexed app should be ignored.
+                AppEntry {
+                    id: "app:/System/Applications/Notes.app".into(),
+                    name: "Notes".into(),
+                    path: "/System/Applications/Notes.app".into(),
+                    is_running: true,
+                    keywords: vec![],
+                },
+                AppEntry {
+                    id: "app:/opt/custom/Tool.app".into(),
+                    name: "Custom Tool".into(),
+                    path: "/opt/custom/Tool.app".into(),
+                    is_running: true,
+                    keywords: vec![],
+                },
+            ],
+        );
+
+        let empty = engine.search("", None);
+        assert_eq!(empty.len(), 3);
+        assert!(empty.iter().any(|r| r.title == "Notes" && r.is_running));
+        assert!(empty.iter().any(|r| r.title == "Safari" && !r.is_running));
+        assert!(
+            empty
+                .iter()
+                .any(|r| r.title == "Custom Tool" && r.is_running)
+        );
+
+        let extra_match = engine.search("custom", None);
+        assert_eq!(extra_match.len(), 1);
+        assert_eq!(extra_match[0].title, "Custom Tool");
 
         let _ = fs::remove_dir_all(root);
     }
@@ -581,6 +722,31 @@ content = "Hello {{clipboard}}!"
         assert_eq!(engine.search("sleep", None).len(), 1);
         assert!(engine.search("empty trash", None).is_empty());
         assert!(engine.search("close all", None).is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_async_frecency_write_preserves_existing_warning_until_save_succeeds() {
+        let (root, paths) = temp_paths("async-warning");
+        // Make frecency_file a directory so both startup read and async save fail cleanly.
+        fs::create_dir_all(paths.frecency_file()).unwrap();
+
+        let mut engine = Engine::new(paths.clone());
+        assert!(engine.active_warning().is_some());
+
+        engine.record_use_with_query_async("com.apple.Safari", Some("saf"));
+        engine.flush_frecency();
+        assert!(
+            engine.active_warning().is_some(),
+            "failed background write must not clear frecency warning"
+        );
+
+        // Remove the blocking directory so the next async write succeeds and clears the warning.
+        fs::remove_dir(paths.frecency_file()).unwrap();
+        engine.record_use_with_query_async("com.apple.Safari", Some("saf"));
+        engine.flush_frecency();
+        assert!(engine.active_warning().is_none());
 
         let _ = fs::remove_dir_all(root);
     }

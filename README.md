@@ -105,7 +105,7 @@ Typing an exact `keyword` always ranks that snippet first. Supported placeholder
 
 - `crates/glint-core`: Platform-agnostic Rust library for config parsing, accent-insensitive fuzzy matching, frecency and per-query scoring, suggestion ranking, snippet rendering, and file result ranking.
 - `crates/glint-ffi`: Minimal C ABI static library (`libglint_ffi.a`) and header (`include/glint_core.h`) bridging `glint-core` to non-Rust UI shells.
-- `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, OS-wide app-activation observation, `mdfind` fallback file search, and pasteboard actions.
+- `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, OS-wide app-activation observation, Spotlight `MDQuery` fallback file search, and pasteboard actions.
 
 A future Linux frontend can link `glint-core` directly as a Rust crate and share the same `~/.config/glint/` files.
 

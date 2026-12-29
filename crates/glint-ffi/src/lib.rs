@@ -2,8 +2,17 @@ use glint_core::Engine;
 use glint_core::search::{AppEntry, FileEntry};
 use glint_core::snippets::SnippetPayload;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+
+#[derive(Debug, Deserialize)]
+struct RunningAppsPayload {
+    #[serde(default)]
+    running_ids: HashSet<String>,
+    #[serde(default)]
+    extra_running: Vec<AppEntry>,
+}
 
 #[derive(Debug, Deserialize)]
 struct SnippetInput {
@@ -107,6 +116,30 @@ pub unsafe extern "C" fn glint_engine_set_apps_json(
     };
     if let Ok(apps) = serde_json::from_str::<Vec<AppEntry>>(raw) {
         engine.inner.set_apps(apps);
+    }
+}
+
+/// Updates running state in-place for indexed apps and replaces any extra running apps
+/// outside configured `app_dirs`, using JSON `{"running_ids": [...], "extra_running": [...]}`.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `payload_json` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_set_running_apps_json(
+    engine: *mut GlintEngine,
+    payload_json: *const c_char,
+) {
+    let Some(engine) = (unsafe { engine.as_mut() }) else {
+        return;
+    };
+    let Some(raw) = (unsafe { c_str_to_str(payload_json) }) else {
+        return;
+    };
+    if let Ok(payload) = serde_json::from_str::<RunningAppsPayload>(raw) {
+        engine
+            .inner
+            .set_running_apps(&payload.running_ids, payload.extra_running);
     }
 }
 
@@ -221,7 +254,7 @@ pub unsafe extern "C" fn glint_engine_rank_files_json(
     json_to_c_string(&results)
 }
 
-/// Records a use of `item_id` in the frecency store and persists it to disk.
+/// Records a use of `item_id` in the frecency store and queues background persistence to disk.
 ///
 /// # Safety
 /// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
@@ -232,11 +265,12 @@ pub unsafe extern "C" fn glint_engine_record_use(engine: *mut GlintEngine, item_
         return;
     };
     if let Some(id) = unsafe { c_str_to_str(item_id) } {
-        engine.inner.record_use(id);
+        engine.inner.record_use_async(id);
     }
 }
 
-/// Records a use of `item_id` associated with `query` for per-query memory and global frecency.
+/// Records a use of `item_id` associated with `query` for per-query memory and global frecency,
+/// persisting asynchronously on a background thread.
 ///
 /// # Safety
 /// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
@@ -252,8 +286,39 @@ pub unsafe extern "C" fn glint_engine_record_use_with_query(
     };
     if let Some(id) = unsafe { c_str_to_str(item_id) } {
         let q = unsafe { c_str_to_str(query) };
-        engine.inner.record_use_with_query(id, q);
+        engine.inner.record_use_with_query_async(id, q);
     }
+}
+
+/// Waits for any queued background frecency write to complete.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_flush_frecency(engine: *mut GlintEngine) {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return;
+    };
+    engine.inner.flush_frecency();
+}
+
+/// Returns whether the snippet identified by `snippet_id` contains a `{{clipboard}}` placeholder.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `snippet_id` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glint_engine_snippet_uses_clipboard(
+    engine: *const GlintEngine,
+    snippet_id: *const c_char,
+) -> bool {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return false;
+    };
+    let Some(id) = (unsafe { c_str_to_str(snippet_id) }) else {
+        return false;
+    };
+    engine.inner.snippet_uses_clipboard(id)
 }
 
 /// Renders the snippet identified by `snippet_id`, expanding placeholders.
@@ -578,6 +643,25 @@ mod tests {
             let rendered_str = CStr::from_ptr(rendered_ptr).to_str().unwrap();
             assert_eq!(rendered_str, "Hello Glint");
             glint_string_free(rendered_ptr);
+
+            assert!(glint_engine_snippet_uses_clipboard(
+                engine,
+                snippet_id.as_ptr()
+            ));
+
+            let running_json = CString::new(
+                r#"{"running_ids":[],"extra_running":[{"id":"app:/opt/Tool.app","name":"Tool","path":"/opt/Tool.app","is_running":true,"keywords":[]}]}"#,
+            )
+            .unwrap();
+            glint_engine_set_running_apps_json(engine, running_json.as_ptr());
+            let tool_query = CString::new("tool").unwrap();
+            let tool_ptr = glint_engine_search_json(engine, tool_query.as_ptr());
+            assert!(!tool_ptr.is_null());
+            assert!(CStr::from_ptr(tool_ptr).to_str().unwrap().contains("Tool"));
+            glint_string_free(tool_ptr);
+
+            glint_engine_record_use_with_query(engine, snippet_id.as_ptr(), query.as_ptr());
+            glint_engine_flush_frecency(engine);
 
             glint_engine_free(engine);
         }

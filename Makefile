@@ -17,7 +17,7 @@ core:
 	MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) cargo build --release -p glint-ffi
 
 build: core
-	cd macos && swift build -c release
+	cd macos && swift build -c release -Xlinker -dead_strip -Xswiftc -cross-module-optimization
 
 app: build
 	@set -euo pipefail; \
@@ -25,6 +25,7 @@ app: build
 	rm -rf "$(APP_BUNDLE)"; \
 	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"; \
 	cp "$$BIN_DIR/Glint" "$(APP_BUNDLE)/Contents/MacOS/Glint"; \
+	strip -x "$(APP_BUNDLE)/Contents/MacOS/Glint"; \
 	cp macos/Info.plist.in "$(APP_BUNDLE)/Contents/Info.plist"; \
 	codesign --force --deep --sign "$(CODESIGN_IDENTITY)" "$(APP_BUNDLE)"
 

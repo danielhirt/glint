@@ -1,7 +1,9 @@
+use crate::fuzzy::FoldedText;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,10 +14,30 @@ pub struct Snippet {
     pub content: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IndexedSnippet {
     pub id: String,
     pub snippet: Snippet,
+    pub(crate) preview: String,
+    pub(crate) lowercase_name: String,
+    pub(crate) normalized_keyword: Option<String>,
+    pub(crate) folded_name: FoldedText,
+    pub(crate) folded_keyword: Option<FoldedText>,
+    pub(crate) uses_clipboard: bool,
+}
+
+impl PartialEq for IndexedSnippet {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.snippet == other.snippet
+    }
+}
+
+impl Eq for IndexedSnippet {}
+
+impl IndexedSnippet {
+    pub fn uses_clipboard(&self) -> bool {
+        self.uses_clipboard
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,7 +53,7 @@ impl From<&IndexedSnippet> for SnippetPayload {
         Self {
             id: entry.id.clone(),
             name: entry.snippet.name.clone(),
-            keyword: entry.snippet.normalized_keyword().map(str::to_string),
+            keyword: entry.normalized_keyword.clone(),
             content: entry.snippet.content.clone(),
         }
     }
@@ -104,8 +126,23 @@ impl Snippet {
     }
 }
 
+pub fn template_uses_clipboard(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return false;
+        };
+        if after_open[..end].trim() == "clipboard" {
+            return true;
+        }
+        rest = &after_open[end + 2..];
+    }
+    false
+}
+
 pub fn index_snippets(snippets: Vec<Snippet>) -> Vec<IndexedSnippet> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(snippets.len());
     snippets
         .into_iter()
         .enumerate()
@@ -118,7 +155,23 @@ pub fn index_snippets(snippets: Vec<Snippet>) -> Vec<IndexedSnippet> {
             } else {
                 format!("{base}#{seen}")
             };
-            IndexedSnippet { id, snippet }
+            let preview = snippet.preview();
+            let lowercase_name = snippet.name.to_lowercase();
+            let normalized_keyword = snippet.normalized_keyword().map(str::to_string);
+            let folded_name = FoldedText::new_target(&snippet.name);
+            let folded_keyword = normalized_keyword.as_deref().map(FoldedText::new_target);
+            let uses_clipboard = template_uses_clipboard(&snippet.content);
+
+            IndexedSnippet {
+                id,
+                snippet,
+                preview,
+                lowercase_name,
+                normalized_keyword,
+                folded_name,
+                folded_keyword,
+                uses_clipboard,
+            }
         })
         .collect()
 }
@@ -130,11 +183,11 @@ struct SnippetsFile {
 }
 
 pub fn load_snippets(path: &Path) -> Result<Vec<IndexedSnippet>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+    };
     let parsed: SnippetsFile =
         toml::from_str(&raw).map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
     Ok(index_snippets(parsed.snippet))
@@ -268,8 +321,19 @@ content = "{{date}}"
         assert_eq!(snippets[2].id, "snippet:name:iso date");
         assert_eq!(snippets[0].snippet.content, "Best,\nDaniel");
         assert_eq!(snippets[0].snippet.preview(), "Best, Daniel");
+        assert!(!snippets[0].uses_clipboard());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detects_clipboard_placeholder_accurately() {
+        assert!(template_uses_clipboard("Hello {{clipboard}}!"));
+        assert!(template_uses_clipboard("Hello {{ clipboard }}!"));
+        assert!(!template_uses_clipboard(
+            "Hello {{date}} and clipboard text"
+        ));
+        assert!(!template_uses_clipboard("Unclosed {{clipboard"));
     }
 
     #[test]

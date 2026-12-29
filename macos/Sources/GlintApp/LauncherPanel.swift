@@ -217,6 +217,8 @@ private final class KeycapView: NSView {
 private final class ActionHintView: NSStackView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let keycapsStack = NSStackView()
+    private var currentTitle: String?
+    private var currentKeys: [String] = []
 
     init() {
         super.init(frame: .zero)
@@ -241,7 +243,13 @@ private final class ActionHintView: NSStackView {
     }
 
     func configure(title: String, keys: [String]) {
+        if title == currentTitle && keys == currentKeys {
+            return
+        }
+        currentTitle = title
         titleLabel.stringValue = title
+        guard keys != currentKeys else { return }
+        currentKeys = keys
         for view in keycapsStack.arrangedSubviews {
             keycapsStack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -539,6 +547,14 @@ private final class RoundedSelectionRowView: NSTableRowView {
 }
 
 private final class ResultRowCellView: NSTableCellView {
+    private static let baseMediumFont = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+    private static let baseRegularFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+    private static let matchSemiboldFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    private static let snippetSymbolImage: NSImage? = NSImage(
+        systemSymbolName: "text.quote",
+        accessibilityDescription: "Snippet"
+    )?.withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+
     private let iconContainer = NSView()
     private let iconImageView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -548,14 +564,31 @@ private final class ResultRowCellView: NSTableCellView {
     private let keywordPillContainer = NSView()
     private let keywordPillLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
+    private var showsTintedIconBackdrop = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setupViews()
+        refreshLayerColors()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshLayerColors()
+    }
+
+    private func refreshLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            runningDot.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.9).cgColor
+            keywordPillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.075).cgColor
+            iconContainer.layer?.backgroundColor = showsTintedIconBackdrop
+                ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                : NSColor.clear.cgColor
+        }
     }
 
     private func setupViews() {
@@ -654,14 +687,10 @@ private final class ResultRowCellView: NSTableCellView {
             indices: result.matchIndices
         )
 
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            runningDot.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.9).cgColor
-            keywordPillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.075).cgColor
-        }
-
+        let needsBackdrop: Bool
         switch result.kind {
         case .app:
-            iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+            needsBackdrop = false
             iconImageView.image = icon
             iconImageView.contentTintColor = nil
             subtitleLabel.isHidden = true
@@ -671,14 +700,8 @@ private final class ResultRowCellView: NSTableCellView {
             badgeLabel.isHidden = false
 
         case .snippet:
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                iconContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            }
-            let symbol = NSImage(
-                systemSymbolName: "text.quote",
-                accessibilityDescription: "Snippet"
-            )?.withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
-            iconImageView.image = symbol
+            needsBackdrop = true
+            iconImageView.image = Self.snippetSymbolImage
             iconImageView.contentTintColor = .secondaryLabelColor
             subtitleLabel.stringValue = result.subtitle
             subtitleLabel.isHidden = result.subtitle.isEmpty
@@ -693,7 +716,7 @@ private final class ResultRowCellView: NSTableCellView {
             badgeLabel.isHidden = false
 
         case .file:
-            iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+            needsBackdrop = false
             iconImageView.image = icon
             iconImageView.contentTintColor = nil
             subtitleLabel.stringValue = result.subtitle
@@ -704,9 +727,7 @@ private final class ResultRowCellView: NSTableCellView {
             badgeLabel.isHidden = false
 
         case .systemAction:
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                iconContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            }
+            needsBackdrop = true
             iconImageView.image = SystemActionIcons.image(for: result.icon, pointSize: 11.5)
             iconImageView.contentTintColor = .secondaryLabelColor
             subtitleLabel.stringValue = result.subtitle
@@ -716,14 +737,25 @@ private final class ResultRowCellView: NSTableCellView {
             badgeLabel.stringValue = "System"
             badgeLabel.isHidden = false
         }
+
+        if showsTintedIconBackdrop != needsBackdrop {
+            showsTintedIconBackdrop = needsBackdrop
+            if needsBackdrop {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    iconContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                }
+            } else {
+                iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
     }
 
     /// Highlights Unicode scalar indices returned by `glint-core`, using `unicodeScalars`
-    /// so combining marks (NFD) stay aligned with UTF-16 NSRange offsets.
+    /// so combining marks (NFD) stay aligned with UTF-16 NSRange offsets, coalescing contiguous
+    /// runs into single attribute ranges.
     private func highlightedTitle(_ title: String, indices: [Int]) -> NSAttributedString {
         let hasMatches = !indices.isEmpty
-        let baseFont = NSFont.systemFont(ofSize: 13.5, weight: hasMatches ? .regular : .medium)
-        let matchFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        let baseFont = hasMatches ? Self.baseRegularFont : Self.baseMediumFont
         let baseColor = hasMatches
             ? NSColor.labelColor.withAlphaComponent(0.72)
             : NSColor.labelColor
@@ -737,20 +769,33 @@ private final class ResultRowCellView: NSTableCellView {
         )
 
         guard hasMatches else { return attributed }
+        let matchAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.matchSemiboldFont,
+            .foregroundColor: NSColor.labelColor,
+        ]
         let indexSet = Set(indices)
         var utf16Offset = 0
+        var runStart: Int?
+        var runLength = 0
+
         for (scalarIdx, scalar) in title.unicodeScalars.enumerated() {
             let len = scalar.utf16.count
             if indexSet.contains(scalarIdx) {
-                attributed.addAttributes(
-                    [
-                        .font: matchFont,
-                        .foregroundColor: NSColor.labelColor,
-                    ],
-                    range: NSRange(location: utf16Offset, length: len)
-                )
+                if runStart == nil {
+                    runStart = utf16Offset
+                    runLength = len
+                } else {
+                    runLength += len
+                }
+            } else if let start = runStart {
+                attributed.addAttributes(matchAttrs, range: NSRange(location: start, length: runLength))
+                runStart = nil
+                runLength = 0
             }
             utf16Offset += len
+        }
+        if let start = runStart {
+            attributed.addAttributes(matchAttrs, range: NSRange(location: start, length: runLength))
         }
         return attributed
     }
@@ -926,7 +971,7 @@ final class LauncherPanelController: NSObject,
     var onConfirmAction: ((SearchResult) -> Void)?
     var onSelectionChanged: (() -> Void)?
     var onDismissed: (() -> Void)?
-    var iconProvider: ((String) -> NSImage)?
+    var iconProvider: ((String, ItemKind, Bool) -> NSImage)?
 
     private let panel: NonActivatingPanel
     private let visualEffect = SurfaceEffectView()
@@ -943,11 +988,9 @@ final class LauncherPanelController: NSObject,
     private let tableView = NonFocusStealingTableView()
     private let emptyLabel = NSTextField(labelWithString: "No matching results")
 
-    // Inline snippet editor hierarchy
-    private let editorView = SnippetEditorView()
-
-    // Inline secondary confirmation hierarchy
-    private let confirmationView = ConfirmationPromptView()
+    // Lazily constructed secondary view hierarchies (avoid NSTextView / button init at launch)
+    private var editorView: SnippetEditorView?
+    private var confirmationView: ConfirmationPromptView?
 
     // Shared footer
     private let footer = TintedView()
@@ -960,17 +1003,21 @@ final class LauncherPanelController: NSObject,
 
     private var sectionHeaderHeightConstraint: NSLayoutConstraint!
     private var scrollHeightConstraint: NSLayoutConstraint!
+    private var lastAppliedAppearance: AppearanceConfig?
     private var results: [SearchResult] = []
     private var sectionTitle: String?
     private var isSearchingFiles = false
     private var isEditingSnippet = false
     private var editingSnippetID: String?
+    private var userMovedSelection = false
+    private var isUpdatingSelectionProgrammatically = false
     private var pendingConfirmationResult: SearchResult?
     private var pendingConfirmation: ActionConfirmation?
     private var confirmationArmedAt: TimeInterval = 0
     private(set) var sessionToken: UInt64 = 0
     private var panelWidth: CGFloat = 640
     private var maxVisibleRows: Int = 8
+    private var hasActiveTransientStatus = false
     private var transientStatusResetWorkItem: DispatchWorkItem?
     private var pendingHideWorkItem: DispatchWorkItem?
 
@@ -994,7 +1041,7 @@ final class LauncherPanelController: NSObject,
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 120),
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         super.init()
         setupPanel()
@@ -1169,16 +1216,6 @@ final class LauncherPanelController: NSObject,
         searchContainer.addSubview(scrollView)
         searchContainer.addSubview(emptyLabel)
 
-        editorView.translatesAutoresizingMaskIntoConstraints = false
-        editorView.isHidden = true
-        editorView.onSaveRequested = { [weak self] in self?.submitSnippetEditor() }
-        editorView.onCancelRequested = { [weak self] in self?.exitSnippetEditor() }
-
-        confirmationView.translatesAutoresizingMaskIntoConstraints = false
-        confirmationView.isHidden = true
-        confirmationView.onConfirm = { [weak self] in self?.confirmPendingAction(fromKeyboard: false) }
-        confirmationView.onCancel = { [weak self] in self?.exitConfirmationPrompt() }
-
         footer.translatesAutoresizingMaskIntoConstraints = false
         footer.fillProvider = { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -1213,8 +1250,6 @@ final class LauncherPanelController: NSObject,
         footer.addSubview(actionsStack)
 
         visualEffect.addSubview(searchContainer)
-        visualEffect.addSubview(editorView)
-        visualEffect.addSubview(confirmationView)
         visualEffect.addSubview(footer)
 
         sectionHeaderHeightConstraint = sectionHeaderContainer.heightAnchor.constraint(equalToConstant: 0)
@@ -1225,16 +1260,6 @@ final class LauncherPanelController: NSObject,
             searchContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             searchContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             searchContainer.bottomAnchor.constraint(equalTo: footer.topAnchor),
-
-            editorView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
-            editorView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            editorView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
-            editorView.bottomAnchor.constraint(equalTo: footer.topAnchor),
-
-            confirmationView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
-            confirmationView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            confirmationView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
-            confirmationView.bottomAnchor.constraint(equalTo: footer.topAnchor),
 
             searchHeader.topAnchor.constraint(equalTo: searchContainer.topAnchor),
             searchHeader.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
@@ -1293,6 +1318,48 @@ final class LauncherPanelController: NSObject,
         ])
     }
 
+    private func ensureEditorView() -> SnippetEditorView {
+        if let existing = editorView {
+            return existing
+        }
+        let view = SnippetEditorView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.isHidden = true
+        view.onSaveRequested = { [weak self] in self?.submitSnippetEditor() }
+        view.onCancelRequested = { [weak self] in self?.exitSnippetEditor() }
+        visualEffect.addSubview(view, positioned: .below, relativeTo: footer)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            view.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: footer.topAnchor),
+        ])
+        view.refreshAppearance()
+        editorView = view
+        return view
+    }
+
+    private func ensureConfirmationView() -> ConfirmationPromptView {
+        if let existing = confirmationView {
+            return existing
+        }
+        let view = ConfirmationPromptView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.isHidden = true
+        view.onConfirm = { [weak self] in self?.confirmPendingAction(fromKeyboard: false) }
+        view.onCancel = { [weak self] in self?.exitConfirmationPrompt() }
+        visualEffect.addSubview(view, positioned: .below, relativeTo: footer)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            view.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: footer.topAnchor),
+        ])
+        view.refreshAppearance()
+        confirmationView = view
+        return view
+    }
+
     private func refreshSurfaceColors() {
         visualEffect.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = visualEffect.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -1301,8 +1368,8 @@ final class LauncherPanelController: NSObject,
                 : NSColor.black.withAlphaComponent(0.08)).cgColor
             modePillContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
         }
-        editorView.refreshAppearance()
-        confirmationView.refreshAppearance()
+        editorView?.refreshAppearance()
+        confirmationView?.refreshAppearance()
         footer.updateFill()
     }
 
@@ -1325,6 +1392,8 @@ final class LauncherPanelController: NSObject,
     }
 
     func applyAppearance(_ appearance: AppearanceConfig) {
+        guard lastAppliedAppearance != appearance else { return }
+        lastAppliedAppearance = appearance
         panelWidth = CGFloat(appearance.width)
         maxVisibleRows = appearance.maxResults
 
@@ -1347,14 +1416,18 @@ final class LauncherPanelController: NSObject,
         sessionToken &+= 1
         pendingHideWorkItem?.cancel()
         pendingHideWorkItem = nil
-        transientStatusResetWorkItem?.cancel()
-        transientStatusResetWorkItem = nil
+        clearTransientStatusState()
 
         setEditorMode(active: false, editingID: nil)
         searchField.stringValue = ""
         modePillContainer.isHidden = true
         isSearchingFiles = false
-        updateResults(initialResults, sectionTitle: initialResults.isEmpty ? nil : "Suggestions")
+        userMovedSelection = false
+        updateResults(
+            initialResults,
+            sectionTitle: initialResults.isEmpty ? nil : "Suggestions",
+            skipFrameUpdate: true
+        )
         updatePanelFrame(reposition: true)
         panel.orderFrontRegardless()
         panel.makeKey()
@@ -1365,11 +1438,11 @@ final class LauncherPanelController: NSObject,
         sessionToken &+= 1
         pendingHideWorkItem?.cancel()
         pendingHideWorkItem = nil
-        transientStatusResetWorkItem?.cancel()
-        transientStatusResetWorkItem = nil
+        clearTransientStatusState()
 
         let wasVisible = panel.isVisible
-        editorView.configure(editing: editing, prefilledName: prefilledName)
+        let editor = ensureEditorView()
+        editor.configure(editing: editing, prefilledName: prefilledName)
         setEditorMode(active: true, editingID: editing?.id)
         refreshDefaultFooterHint()
         updatePanelFrame(reposition: !wasVisible)
@@ -1377,17 +1450,18 @@ final class LauncherPanelController: NSObject,
         panel.orderFrontRegardless()
         panel.makeKey()
         if editing == nil && (prefilledName?.isEmpty ?? true) {
-            panel.makeFirstResponder(editorView.nameField)
+            panel.makeFirstResponder(editor.nameField)
         } else if editing == nil {
-            panel.makeFirstResponder(editorView.keywordField)
+            panel.makeFirstResponder(editor.keywordField)
         } else {
-            panel.makeFirstResponder(editorView.contentTextView)
+            panel.makeFirstResponder(editor.contentTextView)
         }
     }
 
     func exitSnippetEditor(setQuery newQuery: String? = nil) {
         guard isEditingSnippet else { return }
         sessionToken &+= 1
+        clearTransientStatusState()
         setEditorMode(active: false, editingID: nil)
         if let newQuery {
             searchField.stringValue = newQuery
@@ -1402,13 +1476,13 @@ final class LauncherPanelController: NSObject,
         pendingConfirmationResult = nil
         pendingConfirmation = nil
         panel.isConfirmingAction = false
-        confirmationView.isHidden = true
+        confirmationView?.isHidden = true
 
         isEditingSnippet = active
         editingSnippetID = editingID
         panel.isEditingSnippet = active
         searchContainer.isHidden = active
-        editorView.isHidden = !active
+        editorView?.isHidden = !active
     }
 
     func showActionConfirmation(
@@ -1419,21 +1493,21 @@ final class LauncherPanelController: NSObject,
         sessionToken &+= 1
         pendingHideWorkItem?.cancel()
         pendingHideWorkItem = nil
-        transientStatusResetWorkItem?.cancel()
-        transientStatusResetWorkItem = nil
+        clearTransientStatusState()
 
         isEditingSnippet = false
         editingSnippetID = nil
         panel.isEditingSnippet = false
-        editorView.isHidden = true
+        editorView?.isHidden = true
 
         pendingConfirmationResult = result
         pendingConfirmation = confirmation
         confirmationArmedAt = ProcessInfo.processInfo.systemUptime + guardDelay
         panel.isConfirmingAction = true
-        confirmationView.configure(confirmation: confirmation, iconName: result.icon)
+        let prompt = ensureConfirmationView()
+        prompt.configure(confirmation: confirmation, iconName: result.icon)
         searchContainer.isHidden = true
-        confirmationView.isHidden = false
+        prompt.isHidden = false
 
         refreshDefaultFooterHint()
         updatePanelFrame(reposition: !panel.isVisible)
@@ -1445,10 +1519,11 @@ final class LauncherPanelController: NSObject,
     func exitConfirmationPrompt() {
         guard pendingConfirmationResult != nil else { return }
         sessionToken &+= 1
+        clearTransientStatusState()
         pendingConfirmationResult = nil
         pendingConfirmation = nil
         panel.isConfirmingAction = false
-        confirmationView.isHidden = true
+        confirmationView?.isHidden = true
         searchContainer.isHidden = false
 
         refreshDefaultFooterHint()
@@ -1468,19 +1543,20 @@ final class LauncherPanelController: NSObject,
     }
 
     private func submitSnippetEditor() {
-        let name = editorView.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keywordRaw = editorView.keywordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let editor = editorView else { return }
+        let name = editor.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keywordRaw = editor.keywordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let keyword = keywordRaw.isEmpty ? nil : keywordRaw
-        let content = editorView.contentTextView.string
+        let content = editor.contentTextView.string
 
         if name.isEmpty {
             showTransientStatus("Enter a snippet name before saving", duration: 2.5)
-            panel.makeFirstResponder(editorView.nameField)
+            panel.makeFirstResponder(editor.nameField)
             return
         }
         if content.isEmpty {
             showTransientStatus("Enter snippet content before saving", duration: 2.5)
-            panel.makeFirstResponder(editorView.contentTextView)
+            panel.makeFirstResponder(editor.contentTextView)
             return
         }
 
@@ -1511,14 +1587,24 @@ final class LauncherPanelController: NSObject,
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func clearTransientStatusState() {
+        hasActiveTransientStatus = false
+        transientStatusResetWorkItem?.cancel()
+        transientStatusResetWorkItem = nil
+    }
+
     func showTransientStatus(_ message: String, duration: TimeInterval? = 2.2) {
         transientStatusResetWorkItem?.cancel()
         transientStatusResetWorkItem = nil
+        hasActiveTransientStatus = true
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.stringValue = message
         guard let duration else { return }
         let work = DispatchWorkItem { [weak self] in
-            self?.refreshDefaultFooterHint()
+            guard let self else { return }
+            self.hasActiveTransientStatus = false
+            self.transientStatusResetWorkItem = nil
+            self.refreshDefaultFooterHint()
         }
         transientStatusResetWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -1527,19 +1613,33 @@ final class LauncherPanelController: NSObject,
     func updateResults(
         _ newResults: [SearchResult],
         sectionTitle: String? = nil,
-        searchingFiles: Bool = false
+        searchingFiles: Bool = false,
+        preserveSelection: Bool = false,
+        skipFrameUpdate: Bool = false
     ) {
-        results = newResults
-        self.sectionTitle = sectionTitle
-        self.isSearchingFiles = searchingFiles
-        tableView.reloadData()
-
-        if !results.isEmpty {
-            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            tableView.scrollRowToVisible(0)
-            emptyLabel.isHidden = true
+        let previousSelectedID = selectedResult()?.id
+        let effectiveResults: [SearchResult]
+        if preserveSelection && userMovedSelection && !results.isEmpty {
+            // Once the user is navigating rows during an async refresh, keep existing rows
+            // anchored in place (refreshing their metadata from `newResults`) and only append
+            // newly discovered items so Enter never hits a surprise row.
+            let freshByID = Dictionary(
+                newResults.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var merged = results.map { freshByID[$0.id] ?? $0 }
+            let existingIDs = Set(merged.map(\.id))
+            for item in newResults where !existingIDs.contains(item.id) {
+                if merged.count >= maxVisibleRows { break }
+                merged.append(item)
+            }
+            effectiveResults = merged
         } else {
-            tableView.deselectAll(nil)
+            effectiveResults = newResults
+        }
+
+        // Always keep empty-state copy aligned with the current query, even if `results` stayed [].
+        if effectiveResults.isEmpty {
             let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespaces)
             if searchingFiles {
                 emptyLabel.stringValue = "Searching files…"
@@ -1551,7 +1651,52 @@ final class LauncherPanelController: NSObject,
                 emptyLabel.stringValue = "No matching results"
             }
             emptyLabel.isHidden = trimmed.isEmpty
+        } else {
+            emptyLabel.isHidden = true
         }
+
+        if effectiveResults == results
+            && self.sectionTitle == sectionTitle
+            && self.isSearchingFiles == searchingFiles
+        {
+            if !preserveSelection && !results.isEmpty && tableView.selectedRow != 0 {
+                isUpdatingSelectionProgrammatically = true
+                tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                tableView.scrollRowToVisible(0)
+                isUpdatingSelectionProgrammatically = false
+            }
+            if !isEditingSnippet {
+                refreshDefaultFooterHint()
+                if !skipFrameUpdate {
+                    updatePanelFrame(reposition: false)
+                }
+            }
+            return
+        }
+
+        results = effectiveResults
+        self.sectionTitle = sectionTitle
+        self.isSearchingFiles = searchingFiles
+        tableView.reloadData()
+
+        isUpdatingSelectionProgrammatically = true
+        if !results.isEmpty {
+            let targetRow: Int
+            if preserveSelection,
+               userMovedSelection,
+               let previousSelectedID,
+               let idx = results.firstIndex(where: { $0.id == previousSelectedID })
+            {
+                targetRow = idx
+            } else {
+                targetRow = 0
+            }
+            tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+            tableView.scrollRowToVisible(targetRow)
+        } else {
+            tableView.deselectAll(nil)
+        }
+        isUpdatingSelectionProgrammatically = false
 
         if let title = sectionTitle, !results.isEmpty {
             sectionHeaderLabel.stringValue = title
@@ -1563,7 +1708,9 @@ final class LauncherPanelController: NSObject,
 
         if !isEditingSnippet {
             refreshDefaultFooterHint()
-            updatePanelFrame(reposition: false)
+            if !skipFrameUpdate {
+                updatePanelFrame(reposition: false)
+            }
         }
     }
 
@@ -1605,20 +1752,30 @@ final class LauncherPanelController: NSObject,
             totalHeight = chromeHeight + clampedListHeight
         }
 
+        let targetFrame: NSRect
         if reposition {
             let x = visibleFrame.midX - (clampedWidth / 2)
             let y = max(visibleFrame.minY + 24, topAnchor - totalHeight)
-            panel.setFrame(NSRect(x: x, y: y, width: clampedWidth, height: totalHeight), display: true)
+            targetFrame = NSRect(x: x, y: y, width: clampedWidth, height: totalHeight)
         } else {
             let current = panel.frame
             let clampedTop = min(current.maxY, visibleFrame.maxY - 24)
             let newY = max(visibleFrame.minY + 24, clampedTop - totalHeight)
-            panel.setFrame(
-                NSRect(x: current.minX, y: newY, width: clampedWidth, height: totalHeight),
-                display: true
-            )
+            targetFrame = NSRect(x: current.minX, y: newY, width: clampedWidth, height: totalHeight)
         }
-        panel.invalidateShadow()
+
+        let current = panel.frame
+        let originChanged = abs(current.origin.x - targetFrame.origin.x) > 0.5
+            || abs(current.origin.y - targetFrame.origin.y) > 0.5
+        let sizeChanged = abs(current.size.width - targetFrame.size.width) > 0.5
+            || abs(current.size.height - targetFrame.size.height) > 0.5
+
+        if originChanged || sizeChanged {
+            panel.setFrame(targetFrame, display: sizeChanged)
+            if sizeChanged {
+                panel.invalidateShadow()
+            }
+        }
     }
 
     private func activeScreen() -> NSScreen {
@@ -1637,19 +1794,27 @@ final class LauncherPanelController: NSObject,
 
     private func moveSelection(by delta: Int) {
         guard !results.isEmpty else { return }
+        userMovedSelection = true
         let current = tableView.selectedRow
         let next = max(0, min(results.count - 1, (current < 0 ? 0 : current) + delta))
+        guard next != current else { return }
+        isUpdatingSelectionProgrammatically = true
         tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
         tableView.scrollRowToVisible(next)
+        isUpdatingSelectionProgrammatically = false
         onSelectionChanged?()
         refreshDefaultFooterHint()
     }
 
     private func refreshDefaultFooterHint() {
-        statusLabel.textColor = .tertiaryLabelColor
+        func setStatusIfIdle(_ text: String) {
+            guard !hasActiveTransientStatus else { return }
+            statusLabel.textColor = .tertiaryLabelColor
+            statusLabel.stringValue = text
+        }
 
         if let confirmation = pendingConfirmation {
-            statusLabel.stringValue = "Confirmation required"
+            setStatusIfIdle("Confirmation required")
             primaryHint.isHidden = false
             primaryHint.configure(title: confirmation.confirmLabel, keys: ["↵"])
             secondaryHint.isHidden = false
@@ -1659,7 +1824,7 @@ final class LauncherPanelController: NSObject,
         }
 
         if isEditingSnippet {
-            statusLabel.stringValue = editingSnippetID == nil ? "New snippet" : "⌘⌫ Delete"
+            setStatusIfIdle(editingSnippetID == nil ? "New snippet" : "⌘⌫ Delete")
             primaryHint.isHidden = false
             primaryHint.configure(title: "Save", keys: ["⌘", "↵"])
             secondaryHint.isHidden = false
@@ -1674,7 +1839,7 @@ final class LauncherPanelController: NSObject,
         }
 
         guard let item = selectedResult() else {
-            statusLabel.stringValue = isSearchingFiles ? "Searching files…" : "; Snippets"
+            setStatusIfIdle(isSearchingFiles ? "Searching files…" : "; Snippets")
             primaryHint.isHidden = false
             primaryHint.configure(title: "New Snippet", keys: ["⌘", "N"])
             secondaryHint.isHidden = false
@@ -1685,7 +1850,7 @@ final class LauncherPanelController: NSObject,
 
         switch item.kind {
         case .app:
-            statusLabel.stringValue = "; Snippets  ·  ⌘N New"
+            setStatusIfIdle("; Snippets  ·  ⌘N New")
             primaryHint.isHidden = false
             primaryHint.configure(
                 title: item.isRunning ? "Switch to App" : "Open App",
@@ -1696,7 +1861,7 @@ final class LauncherPanelController: NSObject,
             tertiaryHint.isHidden = true
 
         case .snippet:
-            statusLabel.stringValue = "⌘N New  ·  ⌘⌫ Delete"
+            setStatusIfIdle("⌘N New  ·  ⌘⌫ Delete")
             primaryHint.isHidden = false
             primaryHint.configure(title: "Paste", keys: ["↵"])
             secondaryHint.isHidden = false
@@ -1705,7 +1870,7 @@ final class LauncherPanelController: NSObject,
             tertiaryHint.configure(title: "Edit", keys: ["⌘", "E"])
 
         case .file:
-            statusLabel.stringValue = "; Snippets  ·  ⌘N New"
+            setStatusIfIdle("; Snippets  ·  ⌘N New")
             primaryHint.isHidden = false
             primaryHint.configure(
                 title: item.isDirectory ? "Open Folder" : "Open File",
@@ -1716,7 +1881,7 @@ final class LauncherPanelController: NSObject,
             tertiaryHint.isHidden = true
 
         case .systemAction:
-            statusLabel.stringValue = "; Snippets  ·  ⌘N New"
+            setStatusIfIdle("; Snippets  ·  ⌘N New")
             primaryHint.isHidden = false
             primaryHint.configure(
                 title: item.requiresConfirmation ? "Continue" : "Run Action",
@@ -1742,6 +1907,8 @@ final class LauncherPanelController: NSObject,
 
     func controlTextDidChange(_ obj: Notification) {
         sessionToken &+= 1
+        userMovedSelection = false
+        clearTransientStatusState()
         let query = searchField.stringValue
         modePillContainer.isHidden = !query.trimmingCharacters(in: .whitespaces).hasPrefix(";")
         onQueryChanged?(query)
@@ -1784,7 +1951,13 @@ final class LauncherPanelController: NSObject,
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        RoundedSelectionRowView()
+        let identifier = NSUserInterfaceItemIdentifier("GlintResultRow")
+        if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? RoundedSelectionRowView {
+            return reused
+        }
+        let rowView = RoundedSelectionRowView()
+        rowView.identifier = identifier
+        return rowView
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -1798,12 +1971,16 @@ final class LauncherPanelController: NSObject,
         }
 
         let item = results[row]
-        let icon = item.path.flatMap { iconProvider?($0) }
+        let icon = item.path.flatMap { iconProvider?($0, item.kind, item.isDirectory) }
         cell.configure(with: item, icon: icon)
         return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if isUpdatingSelectionProgrammatically {
+            return
+        }
+        userMovedSelection = true
         onSelectionChanged?()
         refreshDefaultFooterHint()
     }

@@ -99,7 +99,7 @@ struct ReloadReport: Decodable {
     }
 }
 
-struct AppEntry: Encodable {
+struct AppEntry: Encodable, Sendable, Equatable {
     let id: String
     let name: String
     let path: String
@@ -112,6 +112,16 @@ struct AppEntry: Encodable {
         case path
         case isRunning = "is_running"
         case keywords
+    }
+}
+
+private struct RunningAppsPayload: Encodable {
+    let runningIds: [String]
+    let extraRunning: [AppEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case runningIds = "running_ids"
+        case extraRunning = "extra_running"
     }
 }
 
@@ -129,7 +139,7 @@ struct FileEntry: Encodable, Sendable, Equatable {
     }
 }
 
-enum ItemKind: String, Decodable {
+enum ItemKind: String, Decodable, Sendable {
     case app
     case snippet
     case file
@@ -150,14 +160,14 @@ struct ActionConfirmation: Codable, Equatable, Sendable {
     }
 }
 
-struct SearchResult: Decodable, Equatable {
+struct SearchResult: Decodable, Equatable, Sendable {
     let id: String
     let kind: ItemKind
     let title: String
     let subtitle: String
     let path: String?
     let isRunning: Bool
-    let isDirectory: Bool
+    var isDirectory: Bool
     let keyword: String?
     let actionKey: String?
     let icon: String?
@@ -244,10 +254,7 @@ final class CoreBridge {
     }
 
     func configSnapshot() -> ConfigSnapshot {
-        guard let raw = takeString(glint_engine_get_config_json(handle)),
-              let data = raw.data(using: .utf8),
-              let snapshot = try? decoder.decode(ConfigSnapshot.self, from: data)
-        else {
+        guard let snapshot = decodeJSON(ConfigSnapshot.self, from: glint_engine_get_config_json(handle)) else {
             fatalError("Failed to decode config snapshot from glint-core")
         }
         return snapshot
@@ -262,35 +269,26 @@ final class CoreBridge {
     }
 
     func setApps(_ apps: [AppEntry]) {
-        guard let data = try? encoder.encode(apps),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return
-        }
-        json.withCString { ptr in
+        withEncodedJSONCString(apps) { ptr in
             glint_engine_set_apps_json(handle, ptr)
         }
     }
 
-    func setSupportedActions(_ actionKeys: [String]) {
-        guard let data = try? encoder.encode(actionKeys),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return
+    func setRunningApps(runningIDs: [String], extraRunning: [AppEntry]) {
+        let payload = RunningAppsPayload(runningIds: runningIDs, extraRunning: extraRunning)
+        withEncodedJSONCString(payload) { ptr in
+            glint_engine_set_running_apps_json(handle, ptr)
         }
-        json.withCString { ptr in
+    }
+
+    func setSupportedActions(_ actionKeys: [String]) {
+        withEncodedJSONCString(actionKeys) { ptr in
             glint_engine_set_supported_actions_json(handle, ptr)
         }
     }
 
     func builtinActionKeys() -> [String] {
-        guard let raw = takeString(glint_engine_builtin_action_keys_json(handle)),
-              let data = raw.data(using: .utf8),
-              let keys = try? decoder.decode([String].self, from: data)
-        else {
-            return []
-        }
-        return keys
+        decodeJSON([String].self, from: glint_engine_builtin_action_keys_json(handle)) ?? []
     }
 
     func recordActivation(appID: String) {
@@ -310,37 +308,18 @@ final class CoreBridge {
     }
 
     func search(_ query: String) -> [SearchResult] {
-        let raw: String? = query.withCString { ptr in
-            takeString(glint_engine_search_json(handle, ptr))
+        query.withCString { ptr in
+            decodeJSON([SearchResult].self, from: glint_engine_search_json(handle, ptr)) ?? []
         }
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let results = try? decoder.decode([SearchResult].self, from: data)
-        else {
-            return []
-        }
-        return results
     }
 
     func rankFiles(query: String, files: [FileEntry]) -> [SearchResult] {
-        guard !files.isEmpty,
-              let filesData = try? encoder.encode(files),
-              let filesJSON = String(data: filesData, encoding: .utf8)
-        else {
-            return []
-        }
-        let raw: String? = query.withCString { qPtr in
-            filesJSON.withCString { fPtr in
-                takeString(glint_engine_rank_files_json(handle, qPtr, fPtr))
+        guard !files.isEmpty else { return [] }
+        return withEncodedJSONCString(files) { fPtr in
+            query.withCString { qPtr in
+                decodeJSON([SearchResult].self, from: glint_engine_rank_files_json(handle, qPtr, fPtr)) ?? []
             }
-        }
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let results = try? decoder.decode([SearchResult].self, from: data)
-        else {
-            return []
-        }
-        return results
+        } ?? []
     }
 
     func recordUse(id: String, query: String? = nil) {
@@ -352,6 +331,16 @@ final class CoreBridge {
             } else {
                 glint_engine_record_use(handle, idPtr)
             }
+        }
+    }
+
+    func flushFrecency() {
+        glint_engine_flush_frecency(handle)
+    }
+
+    func snippetUsesClipboard(id: String) -> Bool {
+        id.withCString { idPtr in
+            glint_engine_snippet_uses_clipboard(handle, idPtr)
         }
     }
 
@@ -367,11 +356,9 @@ final class CoreBridge {
     }
 
     func getSnippet(id: String) -> SnippetRecord? {
-        let raw: String? = id.withCString { idPtr in
-            takeString(glint_engine_get_snippet_json(handle, idPtr))
+        id.withCString { idPtr in
+            decodeJSON(SnippetRecord.self, from: glint_engine_get_snippet_json(handle, idPtr))
         }
-        guard let raw, let data = raw.data(using: .utf8) else { return nil }
-        return try? decoder.decode(SnippetRecord.self, from: data)
     }
 
     func createSnippet(
@@ -380,15 +367,10 @@ final class CoreBridge {
         content: String
     ) -> Result<SnippetRecord, CoreError> {
         let payload = SnippetInputPayload(name: name, keyword: keyword, content: content)
-        guard let data = try? encoder.encode(payload),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return .failure(CoreError(message: "Failed to encode snippet"))
-        }
-        let raw: String? = json.withCString { ptr in
-            takeString(glint_engine_create_snippet_json(handle, ptr))
-        }
-        return decodeSnippetMutation(raw)
+        let ptr: UnsafeMutablePointer<CChar>? = withEncodedJSONCString(payload) { ptr in
+            glint_engine_create_snippet_json(handle, ptr)
+        } ?? nil
+        return decodeSnippetMutation(ptr)
     }
 
     func updateSnippet(
@@ -398,27 +380,19 @@ final class CoreBridge {
         content: String
     ) -> Result<SnippetRecord, CoreError> {
         let payload = SnippetInputPayload(name: name, keyword: keyword, content: content)
-        guard let data = try? encoder.encode(payload),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return .failure(CoreError(message: "Failed to encode snippet"))
-        }
-        let raw: String? = id.withCString { idPtr in
-            json.withCString { payloadPtr in
-                takeString(glint_engine_update_snippet_json(handle, idPtr, payloadPtr))
+        let ptr: UnsafeMutablePointer<CChar>? = withEncodedJSONCString(payload) { payloadPtr in
+            id.withCString { idPtr in
+                glint_engine_update_snippet_json(handle, idPtr, payloadPtr)
             }
-        }
-        return decodeSnippetMutation(raw)
+        } ?? nil
+        return decodeSnippetMutation(ptr)
     }
 
     func deleteSnippet(id: String) -> Result<Bool, CoreError> {
-        let raw: String? = id.withCString { idPtr in
-            takeString(glint_engine_delete_snippet_json(handle, idPtr))
+        let response: DeleteMutationResponse? = id.withCString { idPtr in
+            decodeJSON(DeleteMutationResponse.self, from: glint_engine_delete_snippet_json(handle, idPtr))
         }
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let response = try? decoder.decode(DeleteMutationResponse.self, from: data)
-        else {
+        guard let response else {
             return .failure(CoreError(message: "Failed to delete snippet"))
         }
         if let err = response.error {
@@ -427,11 +401,8 @@ final class CoreBridge {
         return .success(response.deleted)
     }
 
-    private func decodeSnippetMutation(_ raw: String?) -> Result<SnippetRecord, CoreError> {
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let response = try? decoder.decode(SnippetMutationResponse.self, from: data)
-        else {
+    private func decodeSnippetMutation(_ ptr: UnsafeMutablePointer<CChar>?) -> Result<SnippetRecord, CoreError> {
+        guard let response = decodeJSON(SnippetMutationResponse.self, from: ptr) else {
             return .failure(CoreError(message: "Failed to save snippet"))
         }
         if let saved = response.ok {
@@ -441,41 +412,44 @@ final class CoreBridge {
     }
 
     func effectiveAppDirs(defaults: [String]) -> [String] {
-        guard let data = try? encoder.encode(defaults),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return defaults
-        }
-        let raw: String? = json.withCString { ptr in
-            takeString(glint_engine_effective_app_dirs_json(handle, ptr))
-        }
-        guard let raw,
-              let outData = raw.data(using: .utf8),
-              let dirs = try? decoder.decode([String].self, from: outData)
-        else {
-            return defaults
-        }
-        return dirs
+        withEncodedJSONCString(defaults) { ptr in
+            decodeJSON([String].self, from: glint_engine_effective_app_dirs_json(handle, ptr)) ?? defaults
+        } ?? defaults
     }
 
     func effectiveFileSearchDirs() -> [String] {
-        guard let raw = takeString(glint_engine_effective_file_search_dirs_json(handle)),
-              let data = raw.data(using: .utf8),
-              let dirs = try? decoder.decode([String].self, from: data)
-        else {
-            return [NSHomeDirectory()]
-        }
-        return dirs
+        decodeJSON([String].self, from: glint_engine_effective_file_search_dirs_json(handle))
+            ?? [NSHomeDirectory()]
     }
 
     private func decodeReload(_ ptr: UnsafeMutablePointer<CChar>?) -> ReloadReport {
-        guard let raw = takeString(ptr),
-              let data = raw.data(using: .utf8),
-              let report = try? decoder.decode(ReloadReport.self, from: data)
-        else {
-            return ReloadReport(configReloaded: false, snippetsReloaded: false, warning: nil)
+        decodeJSON(ReloadReport.self, from: ptr)
+            ?? ReloadReport(configReloaded: false, snippetsReloaded: false, warning: nil)
+    }
+
+    /// Decodes JSON directly from the returned C UTF-8 buffer without intermediate String copies.
+    private func decodeJSON<T: Decodable>(_ type: T.Type, from ptr: UnsafeMutablePointer<CChar>?) -> T? {
+        guard let ptr else { return nil }
+        defer { glint_string_free(ptr) }
+        let length = strlen(ptr)
+        let data = Data(bytesNoCopy: ptr, count: length, deallocator: .none)
+        return try? decoder.decode(type, from: data)
+    }
+
+    /// Encodes `value` as NUL-terminated UTF-8 JSON bytes and passes the buffer directly to C.
+    @discardableResult
+    private func withEncodedJSONCString<T: Encodable, R>(
+        _ value: T,
+        body: (UnsafePointer<CChar>) -> R
+    ) -> R? {
+        guard var data = try? encoder.encode(value) else { return nil }
+        data.append(0)
+        return data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: CChar.self).baseAddress else {
+                return nil
+            }
+            return body(base)
         }
-        return report
     }
 
     private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {

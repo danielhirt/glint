@@ -141,4 +141,80 @@ final class FileSearchTests: XCTestCase {
         XCTAssertTrue(deleted)
         XCTAssertNil(bridge.getSnippet(id: updated.id))
     }
+
+    @MainActor
+    func testResolveDirectPathAndVerifyAndEnrich() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glint-direct-\(UUID().uuidString)")
+        let file = root.appendingPathComponent("report.txt")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dirEntries = FileSearch.resolveDirectPath(root.path)
+        XCTAssertEqual(dirEntries?.count, 1)
+        XCTAssertEqual(dirEntries?.first?.isDirectory, true)
+
+        let fileEntries = FileSearch.resolveDirectPath(file.path)
+        XCTAssertEqual(fileEntries?.count, 1)
+        XCTAssertEqual(fileEntries?.first?.isDirectory, false)
+        XCTAssertEqual(fileEntries?.first?.name, "report.txt")
+
+        XCTAssertNil(FileSearch.resolveDirectPath(root.appendingPathComponent("missing.txt").path))
+
+        let bridge = CoreBridge()
+        let ranked = bridge.rankFiles(
+            query: "report",
+            files: [
+                FileEntry(path: root.path, name: root.lastPathComponent, parent: "/tmp", isDirectory: false),
+                FileEntry(path: file.path, name: "report.txt", parent: root.path, isDirectory: false),
+                FileEntry(path: root.appendingPathComponent("deleted_report.txt").path, name: "deleted_report.txt", parent: root.path, isDirectory: false),
+            ]
+        )
+        let verified = FileSearch.verifyAndEnrich(ranked)
+        XCTAssertEqual(verified.count, 1)
+        XCTAssertEqual(verified.first?.title, "report.txt")
+        XCTAssertEqual(verified.first?.isDirectory, false)
+
+        let rankedDir = bridge.rankFiles(
+            query: root.lastPathComponent,
+            files: [
+                FileEntry(path: root.path, name: root.lastPathComponent, parent: "/tmp", isDirectory: false),
+            ]
+        )
+        let verifiedDir = FileSearch.verifyAndEnrich(rankedDir)
+        XCTAssertEqual(verifiedDir.first?.isDirectory, true)
+    }
+
+    @MainActor
+    func testSearchDirectPathAndCancellationDeliversSingleFinalCallback() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glint-fs-async-\(UUID().uuidString)")
+        let file = root.appendingPathComponent("hello.txt")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("ok".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fs = FileSearch()
+
+        // Start a Spotlight query and immediately cancel it via a direct-path search.
+        let exp = expectation(description: "direct path resolves once with isFinal=true")
+        var finalCount = 0
+        var resolvedPaths: [String] = []
+
+        fs.search(query: "readme", dirs: [NSHomeDirectory()], debounce: 0.0) { _, _ in
+            XCTFail("Cancelled search must not deliver results")
+        }
+        fs.search(query: file.path, dirs: [root.path], debounce: 0.0) { entries, isFinal in
+            if isFinal {
+                finalCount += 1
+                resolvedPaths = entries.map(\.path)
+                exp.fulfill()
+            }
+        }
+
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(finalCount, 1)
+        XCTAssertEqual(resolvedPaths, [file.path])
+    }
 }

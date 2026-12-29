@@ -13,8 +13,8 @@ Keep Glint minimal and local-first. Stick to app launching, running-app switchin
 - **`macos/`** holds the Swift and AppKit shell (`Sources/GlintApp/` library + `Sources/Glint/main.swift` entrypoint + `Tests/GlintTests/`):
   - `CoreBridge.swift`: Swift wrapper over `CGlintCore`.
   - `HotkeyManager.swift`: Carbon `RegisterEventHotKey` registration.
-  - `AppDiscovery.swift`: `.app` bundle scanning, icon caching, running-app detection, and app/file launch and reveal.
-  - `FileSearch.swift`: Debounced, cancellable `mdfind` and direct-path fallback file search.
+  - `AppDiscovery.swift`: Parallel `.app` bundle scanning, directory-mtime catalog cache, pre-rasterized icon caching, running-app detection, and app/file launch and reveal.
+  - `FileSearch.swift`: Debounced, cancellable in-process Spotlight `MDQuery` and direct-path fallback file search.
   - `SystemActions.swift`: Extensible `SystemActionHandler` protocol and `SystemActionExecutor` registry mapping `action_key` values to macOS implementations.
   - `PasteService.swift`: Pasteboard writes, clipboard restoration, and lazy `AXIsProcessTrusted()` + `CGEvent` `Cmd+V` pasting.
   - `LauncherPanel.swift`: Non-activating `NSPanel`, contextual section headers, inline snippet editor, inline action confirmation prompt, keyboard navigation, and result rendering.

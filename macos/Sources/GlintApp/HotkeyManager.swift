@@ -97,7 +97,7 @@ final class HotkeyManager {
         InstallEventHandler(
             GetApplicationEventTarget(),
             { _, _, _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     HotkeyManager.activeCallback?()
                 }
                 return noErr

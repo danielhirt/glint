@@ -167,14 +167,18 @@ impl Config {
     /// Loads config with non-fatal warnings for unknown keys or an invalid hotkey
     /// (preserving all other valid settings when only the hotkey is invalid).
     pub fn load_with_warnings(path: &Path) -> Result<ConfigLoadResult, String> {
-        if !path.exists() {
-            return Ok(ConfigLoadResult {
-                config: Self::default(),
-                warnings: Vec::new(),
-            });
-        }
-        let raw = fs::read_to_string(path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ConfigLoadResult {
+                    config: Self::default(),
+                    warnings: Vec::new(),
+                });
+            }
+            Err(err) => {
+                return Err(format!("failed to read {}: {err}", path.display()));
+            }
+        };
 
         let value: toml::Value = toml::from_str(&raw)
             .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;

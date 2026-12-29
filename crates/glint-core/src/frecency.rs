@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 7-day half-life in seconds.
@@ -33,12 +35,9 @@ impl FrecencyStore {
     /// Loads `frecency.json`. If the file exists but cannot be parsed, renames it to a
     /// `.corrupt.<timestamp>` backup instead of letting the next save silently wipe it.
     pub fn load_from_with_warning(path: &Path) -> (Self, Option<String>) {
-        if !path.exists() {
-            return (Self::default(), None);
-        }
-
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
             Err(err) => {
                 return (
                     Self::default(),
@@ -65,24 +64,13 @@ impl FrecencyStore {
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let encoded = serde_json::to_string_pretty(self)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    pub fn to_json(&self) -> io::Result<String> {
+        serde_json::to_string(self).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
 
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("frecency.json"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, encoded)?;
-        fs::rename(tmp_path, path)?;
-        Ok(())
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let encoded = self.to_json()?;
+        write_atomic_json(path, &encoded)
     }
 
     pub fn record_at(&mut self, id: &str, now_secs: i64) {
@@ -106,15 +94,23 @@ impl FrecencyStore {
         }
     }
 
-    pub fn query_score_at(&self, raw_query: &str, id: &str, now_secs: i64) -> f64 {
-        let Some(normalized) = normalize_query_key(raw_query) else {
-            return 0.0;
-        };
-        let Some(picks) = self.query_picks.get(&normalized) else {
-            return 0.0;
-        };
+    /// Resolves the per-query picks table once per search so inner candidate loops avoid
+    /// repeating query normalization and outer hash lookups.
+    pub fn picks_for_query(&self, raw_query: &str) -> Option<&HashMap<String, UsageRecord>> {
+        let normalized = normalize_query_key(raw_query)?;
+        self.query_picks.get(&normalized)
+    }
+
+    pub fn score_in_picks(picks: &HashMap<String, UsageRecord>, id: &str, now_secs: i64) -> f64 {
         match picks.get(id) {
             Some(record) => decay(record.score, (now_secs - record.last_used).max(0)),
+            None => 0.0,
+        }
+    }
+
+    pub fn query_score_at(&self, raw_query: &str, id: &str, now_secs: i64) -> f64 {
+        match self.picks_for_query(raw_query) {
+            Some(picks) => Self::score_in_picks(picks, id, now_secs),
             None => 0.0,
         }
     }
@@ -157,6 +153,198 @@ impl FrecencyStore {
     }
 }
 
+pub fn write_atomic_json(path: &Path, encoded: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("frecency.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, encoded)?;
+    fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
+/// Coalescing background writer for `frecency.json` that keeps disk I/O off the UI thread.
+/// Lazily spawns a single worker thread on first enqueue and flushes cleanly on `Drop`.
+struct WriterState {
+    pending: Option<(PathBuf, String)>,
+    queued_gen: u64,
+    completed_gen: u64,
+    succeeded_since_reset: bool,
+    worker_exited: bool,
+    shutdown: bool,
+}
+
+struct WorkerExitGuard {
+    shared: Arc<(Mutex<WriterState>, Condvar, Condvar)>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, _, wake_flusher) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.worker_exited = true;
+        wake_flusher.notify_all();
+    }
+}
+
+pub(crate) struct AsyncFrecencyWriter {
+    shared: Arc<(Mutex<WriterState>, Condvar, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AsyncFrecencyWriter {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(WriterState {
+                    pending: None,
+                    queued_gen: 0,
+                    completed_gen: 0,
+                    succeeded_since_reset: false,
+                    worker_exited: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
+            handle: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let handle = thread::Builder::new()
+            .name("glint-frecency-writer".to_string())
+            .spawn(move || {
+                let _exit_guard = WorkerExitGuard {
+                    shared: Arc::clone(&shared),
+                };
+                let (lock, wake_worker, wake_flusher) = &*shared;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = match wake_worker.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        guard
+                            .pending
+                            .take()
+                            .map(|payload| (payload, guard.queued_gen))
+                    };
+
+                    let Some(((path, encoded), gen_id)) = job else {
+                        break;
+                    };
+
+                    let write_ok = write_atomic_json(&path, &encoded).is_ok();
+
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if gen_id > guard.completed_gen {
+                        guard.completed_gen = gen_id;
+                    }
+                    if write_ok {
+                        guard.succeeded_since_reset = true;
+                    }
+                    wake_flusher.notify_all();
+                }
+            });
+
+        if let Ok(handle) = handle {
+            self.handle = Some(handle);
+        }
+    }
+
+    pub fn enqueue(&mut self, path: PathBuf, encoded: String) {
+        self.ensure_worker();
+        let (lock, wake_worker, _) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.handle.is_none() || guard.worker_exited {
+            drop(guard);
+            // Fallback to synchronous write if OS thread creation failed or worker exited.
+            if write_atomic_json(&path, &encoded).is_ok() {
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.succeeded_since_reset = true;
+            }
+            return;
+        }
+        guard.queued_gen = guard.queued_gen.saturating_add(1);
+        guard.pending = Some((path, encoded));
+        wake_worker.notify_one();
+    }
+
+    pub fn has_succeeded_write(&self) -> bool {
+        let (lock, _, _) = &*self.shared;
+        match lock.lock() {
+            Ok(g) => g.succeeded_since_reset,
+            Err(poisoned) => poisoned.into_inner().succeeded_since_reset,
+        }
+    }
+
+    pub fn flush(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let (lock, _, wake_flusher) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let target = guard.queued_gen;
+        while guard.completed_gen < target && !guard.worker_exited {
+            guard = match wake_flusher.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+impl Drop for AsyncFrecencyWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            {
+                let (lock, wake_worker, _) = &*self.shared;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.shutdown = true;
+                wake_worker.notify_one();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
 pub fn normalize_query_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix(';').map(str::trim).unwrap_or(trimmed);
@@ -178,7 +366,7 @@ fn bump_record(map: &mut HashMap<String, UsageRecord>, id: &str, now_secs: i64) 
     entry.last_used = now_secs;
 }
 
-fn backup_corrupt_file(path: &Path) -> io::Result<std::path::PathBuf> {
+fn backup_corrupt_file(path: &Path) -> io::Result<PathBuf> {
     let base_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -263,6 +451,30 @@ mod tests {
         let mut store = FrecencyStore::default();
         store.record_with_query_at("app:terminal", Some("term"), 1_700_000_000);
         store.save_to(&path).unwrap();
+
+        let (loaded, warning) = FrecencyStore::load_from_with_warning(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded, store);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_writer_coalesces_and_flushes_latest_snapshot() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("glint-frecency-async-{nanos}"));
+        let path = dir.join("frecency.json");
+
+        let mut store = FrecencyStore::default();
+        let mut writer = AsyncFrecencyWriter::new();
+        for i in 0..5 {
+            store.record_at(&format!("app:item{i}"), 1_700_000_000 + i);
+            writer.enqueue(path.clone(), store.to_json().unwrap());
+        }
+        writer.flush();
 
         let (loaded, warning) = FrecencyStore::load_from_with_warning(&path);
         assert!(warning.is_none());

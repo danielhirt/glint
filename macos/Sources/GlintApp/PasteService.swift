@@ -47,26 +47,58 @@ final class PasteService {
             Self.sendCommandV()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            let currentPB = NSPasteboard.general
-            guard currentPB.changeCount == snippetChangeCount else { return }
-            Self.restorePasteboard(currentPB, items: savedItems)
+        if let savedItems {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                let currentPB = NSPasteboard.general
+                guard currentPB.changeCount == snippetChangeCount else { return }
+                Self.restorePasteboard(currentPB, items: savedItems)
+            }
         }
 
         return .pasted
     }
 
-    private func snapshotPasteboard(_ pb: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+    /// Maximum total bytes to snapshot from the clipboard before restoring after a snippet paste.
+    /// High enough to preserve Retina screenshots while still guarding against runaway blobs.
+    private static let maxSnapshotBytes = 64 * 1024 * 1024
+
+    private func snapshotPasteboard(_ pb: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]]? {
         guard let items = pb.pasteboardItems else { return [] }
-        return items.compactMap { item in
+        var totalBytes = 0
+        var snapshot: [[NSPasteboard.PasteboardType: Data]] = []
+        snapshot.reserveCapacity(items.count)
+
+        for item in items {
+            let types = item.types
+            // Skip restoring if any item relies on lazy file promises that would trigger cross-app IPC.
+            for type in types {
+                let raw = type.rawValue
+                if raw.contains("promised") || raw == "com.apple.NSFilePromiseItemMetaData" {
+                    return nil
+                }
+            }
+
+            // Skip redundant uncompressed TIFF when a lossless PNG representation is also present
+            // (common for screenshots, avoiding multi-tens-of-megabytes TIFF serialization).
+            let hasPNG = types.contains(.png)
             var dict: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
+            for type in types {
+                if hasPNG && type == .tiff {
+                    continue
+                }
                 if let data = item.data(forType: type) {
+                    totalBytes += data.count
+                    if totalBytes > Self.maxSnapshotBytes {
+                        return nil
+                    }
                     dict[type] = data
                 }
             }
-            return dict.isEmpty ? nil : dict
+            if !dict.isEmpty {
+                snapshot.append(dict)
+            }
         }
+        return snapshot
     }
 
     private static func restorePasteboard(

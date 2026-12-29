@@ -1,3 +1,4 @@
+use crate::fuzzy::FoldedText;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +28,60 @@ pub struct SystemAction {
     /// Optional secondary confirmation prompt displayed before execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<ActionConfirmation>,
+}
+
+/// Pre-indexed system action metadata used during search to avoid per-keystroke
+/// Unicode folding, lowercasing, and word tokenization.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedActionKeyword {
+    pub folded: FoldedText,
+    pub lower: String,
+    pub words: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedAction {
+    pub action: SystemAction,
+    pub folded_title: FoldedText,
+    pub lowercase_title: String,
+    pub title_words: Vec<String>,
+    pub keywords: Vec<IndexedActionKeyword>,
+}
+
+impl IndexedAction {
+    pub fn from_action(action: SystemAction) -> Self {
+        let lowercase_title = action.title.to_lowercase();
+        let title_words = split_lowercase_words(&lowercase_title);
+        let folded_title = FoldedText::new_target(&action.title);
+        let keywords = action
+            .keywords
+            .iter()
+            .map(|kw| {
+                let lower = kw.to_lowercase();
+                let words = split_lowercase_words(&lower);
+                IndexedActionKeyword {
+                    folded: FoldedText::new_target(kw),
+                    lower,
+                    words,
+                }
+            })
+            .collect();
+        Self {
+            action,
+            folded_title,
+            lowercase_title,
+            title_words,
+            keywords,
+        }
+    }
+}
+
+fn split_lowercase_words(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl SystemAction {

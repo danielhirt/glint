@@ -102,5 +102,142 @@ final class AppDiscoveryTests: XCTestCase {
 
         let aliasResults = bridge.search("findmy")
         XCTAssertEqual(aliasResults.first?.title, "Find My")
+
+        bridge.setRunningApps(
+            runningIDs: ["app:/System/Applications/FindMy.app"],
+            extraRunning: [
+                AppEntry(
+                    id: "app:/opt/Custom.app",
+                    name: "Custom",
+                    path: "/opt/Custom.app",
+                    isRunning: true,
+                    keywords: []
+                ),
+            ]
+        )
+        let runningCheck = bridge.search("findmy")
+        XCTAssertEqual(runningCheck.first?.isRunning, true)
+        let extraCheck = bridge.search("custom")
+        XCTAssertEqual(extraCheck.first?.title, "Custom")
+    }
+
+    @MainActor
+    func testAppDiscoveryCacheHydratesAndInvalidatesOnDirectoryChange() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glint-cache-\(UUID().uuidString)")
+        let appsDir = root.appendingPathComponent("apps")
+        let dataDir = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try makeFakeApp(
+            at: appsDir.appendingPathComponent("Alpha.app"),
+            bundleID: "com.example.alpha",
+            bundleName: "Alpha"
+        )
+
+        let frecencyPath = dataDir.appendingPathComponent("frecency.json").path
+        let first = AppDiscovery()
+        first.configureCacheDirectory(fromFrecencyFile: frecencyPath)
+        let scanned = first.scanIfNeeded(dirs: [appsDir.path], force: true)
+        XCTAssertTrue(scanned.contains(where: { $0.name == "Alpha" }))
+
+        // Wait briefly for the async cache write to land before reloading in a new instance.
+        let cacheURL = dataDir.appendingPathComponent("apps-cache.json")
+        let deadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: cacheURL.path) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        let second = AppDiscovery()
+        second.configureCacheDirectory(fromFrecencyFile: frecencyPath)
+        let hydrated = second.loadCacheIfValid(dirs: [appsDir.path])
+        XCTAssertNotNil(hydrated)
+        XCTAssertTrue(hydrated?.contains(where: { $0.name == "Alpha" }) == true)
+        XCTAssertFalse(second.needsRescan(for: [appsDir.path]))
+
+        // Adding an app bumps directory mtime (advance mtime explicitly to avoid filesystem timestamp granularity).
+        try makeFakeApp(
+            at: appsDir.appendingPathComponent("Beta.app"),
+            bundleID: "com.example.beta",
+            bundleName: "Beta"
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(5)],
+            ofItemAtPath: appsDir.path
+        )
+        XCTAssertTrue(second.needsRescan(for: [appsDir.path]))
+    }
+
+    func testScanHandlesNestedAndSymlinkedRootsWithoutDroppingApps() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glint-roots-\(UUID().uuidString)")
+        let nestA = root.appendingPathComponent("nest/A/B/C")
+        let realTarget = root.appendingPathComponent("real")
+        let linkRoot = root.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: nestA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkRoot, withDestinationURL: realTarget)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try makeFakeApp(
+            at: nestA.appendingPathComponent("Deep.app"),
+            bundleID: "com.example.deep",
+            bundleName: "Deep"
+        )
+        try makeFakeApp(
+            at: realTarget.appendingPathComponent("Linked.app"),
+            bundleID: "com.example.linked",
+            bundleName: "Linked"
+        )
+
+        // Nested root listed after parent: B is seen at depth 2 first, then revisited at depth 0.
+        let nestedDiscovered = AppDiscovery.scanDirectories(
+            [
+                root.appendingPathComponent("nest").path,
+                root.appendingPathComponent("nest/A/B").path,
+            ],
+            includeFinder: false
+        )
+        XCTAssertTrue(nestedDiscovered.contains(where: { $0.name == "Deep" }))
+
+        // Symlinked root listed before its target must still discover apps inside it.
+        let linkedDiscovered = AppDiscovery.scanDirectories(
+            [linkRoot.path, realTarget.path],
+            includeFinder: false
+        )
+        XCTAssertEqual(linkedDiscovered.count, 1)
+        XCTAssertEqual(linkedDiscovered.first?.name, "Linked")
+    }
+
+    @MainActor
+    func testRefreshInBackgroundDeliversCatalogAndCoalescesInFlightDirs() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glint-async-scan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try makeFakeApp(
+            at: root.appendingPathComponent("Gamma.app"),
+            bundleID: "com.example.gamma",
+            bundleName: "Gamma"
+        )
+
+        let discovery = AppDiscovery()
+        let exp = expectation(description: "background scan completes")
+        var received: [AppEntry] = []
+        discovery.refreshInBackground(dirs: [root.path]) { entries in
+            received = entries
+            exp.fulfill()
+        }
+        // Duplicate non-forced call while same dirs are in flight must be coalesced.
+        discovery.refreshInBackground(dirs: [root.path]) { _ in
+            XCTFail("Duplicate in-flight scan should have been coalesced")
+        }
+
+        wait(for: [exp], timeout: 3.0)
+        XCTAssertTrue(received.contains(where: { $0.name == "Gamma" }))
     }
 }

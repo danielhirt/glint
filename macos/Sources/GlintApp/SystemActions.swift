@@ -31,6 +31,9 @@ extension SystemActionHandler {
 
 enum SystemActionIcons {
     @MainActor
+    private static var cache: [String: NSImage] = [:]
+
+    @MainActor
     static func image(for semanticName: String?, pointSize: CGFloat = 11.5) -> NSImage? {
         let symbolName: String
         switch semanticName {
@@ -43,10 +46,18 @@ enum SystemActionIcons {
         default:
             symbolName = "bolt.circle"
         }
-        return NSImage(
+        let cacheKey = "\(symbolName)@\(pointSize)"
+        if let cached = cache[cacheKey] {
+            return cached
+        }
+        guard let img = NSImage(
             systemSymbolName: symbolName,
             accessibilityDescription: semanticName ?? "System Action"
-        )?.withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold))
+        )?.withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold)) else {
+            return nil
+        }
+        cache[cacheKey] = img
+        return img
     }
 }
 
