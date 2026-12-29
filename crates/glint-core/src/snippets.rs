@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -11,14 +12,15 @@ pub struct Snippet {
     pub content: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedSnippet {
+    pub id: String,
+    pub snippet: Snippet,
+}
+
 impl Snippet {
-    pub fn stable_id(&self, index: usize) -> String {
-        if let Some(kw) = self
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    pub fn base_id(&self, index: usize) -> String {
+        if let Some(kw) = self.normalized_keyword() {
             return format!("snippet:kw:{}", kw.to_lowercase());
         }
         let name = self.name.trim();
@@ -60,21 +62,40 @@ impl Snippet {
     }
 }
 
+pub fn index_snippets(snippets: Vec<Snippet>) -> Vec<IndexedSnippet> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    snippets
+        .into_iter()
+        .enumerate()
+        .map(|(index, snippet)| {
+            let base = snippet.base_id(index);
+            let seen = counts.entry(base.clone()).or_insert(0);
+            *seen += 1;
+            let id = if *seen == 1 {
+                base
+            } else {
+                format!("{base}#{seen}")
+            };
+            IndexedSnippet { id, snippet }
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct SnippetsFile {
     #[serde(default, alias = "snippets")]
     snippet: Vec<Snippet>,
 }
 
-pub fn load_snippets(path: &Path) -> Result<Vec<Snippet>, String> {
+pub fn load_snippets(path: &Path) -> Result<Vec<IndexedSnippet>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let parsed: SnippetsFile = toml::from_str(&raw)
-        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
-    Ok(parsed.snippet)
+    let parsed: SnippetsFile =
+        toml::from_str(&raw).map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    Ok(index_snippets(parsed.snippet))
 }
 
 pub struct RenderContext<'a> {
@@ -116,7 +137,6 @@ pub fn render_snippet(template: &str, ctx: &RenderContext<'_>) -> String {
                 }
             }
             _ => {
-                // Leave unknown tokens intact.
                 out.push_str(&rest[start..start + 2 + end + 2]);
             }
         }
@@ -136,7 +156,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn loads_toml_snippets() {
+    fn loads_toml_snippets_and_disambiguates_duplicate_ids() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -156,6 +176,11 @@ Best,
 Daniel"""
 
 [[snippet]]
+name = "Alt Sign-off"
+keyword = "sig"
+content = "Cheers"
+
+[[snippet]]
 name = "ISO Date"
 content = "{{date}}"
 "#,
@@ -163,12 +188,12 @@ content = "{{date}}"
         .unwrap();
 
         let snippets = load_snippets(&path).unwrap();
-        assert_eq!(snippets.len(), 2);
-        assert_eq!(snippets[0].name, "Sign-off");
-        assert_eq!(snippets[0].normalized_keyword(), Some("sig"));
-        assert_eq!(snippets[0].content, "Best,\nDaniel");
-        assert_eq!(snippets[0].preview(), "Best, Daniel");
-        assert_eq!(snippets[1].normalized_keyword(), None);
+        assert_eq!(snippets.len(), 3);
+        assert_eq!(snippets[0].id, "snippet:kw:sig");
+        assert_eq!(snippets[1].id, "snippet:kw:sig#2");
+        assert_eq!(snippets[2].id, "snippet:name:iso date");
+        assert_eq!(snippets[0].snippet.content, "Best,\nDaniel");
+        assert_eq!(snippets[0].snippet.preview(), "Best, Daniel");
 
         let _ = fs::remove_dir_all(dir);
     }

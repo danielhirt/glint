@@ -20,10 +20,10 @@ let package = Package(
             name: "CGlintCore",
             path: "Sources/CGlintCore"
         ),
-        .executableTarget(
-            name: "Glint",
+        .target(
+            name: "GlintApp",
             dependencies: ["CGlintCore"],
-            path: "Sources/Glint",
+            path: "Sources/GlintApp",
             cSettings: [
                 .unsafeFlags(["-I\(ffiIncludeDir)"]),
             ],
@@ -33,6 +33,16 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("ApplicationServices"),
             ]
+        ),
+        .executableTarget(
+            name: "Glint",
+            dependencies: ["GlintApp"],
+            path: "Sources/Glint"
+        ),
+        .testTarget(
+            name: "GlintTests",
+            dependencies: ["GlintApp"],
+            path: "Tests/GlintTests"
         ),
     ]
 )

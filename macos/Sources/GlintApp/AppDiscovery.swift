@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-struct DiscoveredApp: Sendable {
+struct DiscoveredApp: Sendable, Equatable {
     let id: String
     let name: String
     let path: String
@@ -18,7 +18,7 @@ final class AppDiscovery {
         "~/Applications",
     ]
 
-    private static let finderPath = "/System/Library/CoreServices/Finder.app"
+    private nonisolated static let finderPath = "/System/Library/CoreServices/Finder.app"
 
     private var cachedApps: [DiscoveredApp] = []
     private var iconCache: [String: NSImage] = [:]
@@ -46,27 +46,22 @@ final class AppDiscovery {
             $0.activationPolicy == .regular && $0.processIdentifier != selfPID
         }
 
-        var runningBundleIDs = Set<String>()
         var runningPaths = Set<String>()
+        var runningBundleIDsWithoutPath = Set<String>()
         for app in running {
-            if let bid = app.bundleIdentifier {
-                runningBundleIDs.insert(bid)
-            }
             if let url = app.bundleURL {
                 runningPaths.insert(url.resolvingSymlinksInPath().path)
+            } else if let bid = app.bundleIdentifier {
+                runningBundleIDsWithoutPath.insert(bid)
             }
         }
 
-        var coveredBundleIDs = Set<String>()
         var coveredPaths = Set<String>()
 
         var entries = cachedApps.map { app in
-            if let bid = app.bundleIdentifier {
-                coveredBundleIDs.insert(bid)
-            }
             coveredPaths.insert(app.path)
-            let isRunning = (app.bundleIdentifier.map { runningBundleIDs.contains($0) } ?? false)
-                || runningPaths.contains(app.path)
+            let isRunning = runningPaths.contains(app.path)
+                || (app.bundleIdentifier.map { runningBundleIDsWithoutPath.contains($0) } ?? false)
             return AppEntry(
                 id: app.id,
                 name: app.name,
@@ -81,13 +76,9 @@ final class AppDiscovery {
             guard let url = app.bundleURL else { continue }
             let path = url.resolvingSymlinksInPath().path
             if coveredPaths.contains(path) { continue }
-            if let bid = app.bundleIdentifier, coveredBundleIDs.contains(bid) { continue }
-            let name = app.localizedName ?? url.deletingPathExtension().lastPathComponent
-            let id = app.bundleIdentifier.map { "app:\($0)" } ?? "app:\(path)"
+            let name = app.localizedName ?? Self.displayName(for: url)
+            let id = "app:\(path)"
             coveredPaths.insert(path)
-            if let bid = app.bundleIdentifier {
-                coveredBundleIDs.insert(bid)
-            }
             entries.append(
                 AppEntry(
                     id: id,
@@ -112,38 +103,44 @@ final class AppDiscovery {
         return img
     }
 
-    func launchOrFocus(path: String) {
+    func launchOrFocus(path: String, onError: (@MainActor (String) -> Void)? = nil) {
         let url = URL(fileURLWithPath: path)
         let resolvedPath = url.resolvingSymlinksInPath().path
 
         if let running = NSWorkspace.shared.runningApplications.first(where: { app in
             guard app.activationPolicy == .regular else { return false }
-            if let bundleURL = app.bundleURL,
-               bundleURL.resolvingSymlinksInPath().path == resolvedPath
-            {
-                return true
-            }
-            return false
+            guard let bundleURL = app.bundleURL else { return false }
+            return bundleURL.resolvingSymlinksInPath().path == resolvedPath
         }) {
             if running.isHidden {
                 running.unhide()
             }
-            running.activate(options: [.activateAllWindows])
         }
 
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+            guard let error else { return }
+            let message = "Failed to open \(url.deletingPathExtension().lastPathComponent): \(error.localizedDescription)"
+            fputs("Glint: \(message)\n", stderr)
+            if let onError {
+                Task { @MainActor in
+                    onError(message)
+                }
+            }
+        }
     }
 
     func revealInFinder(path: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
-    private static func scanDirectories(_ dirs: [String]) -> [DiscoveredApp] {
+    nonisolated static func scanDirectories(
+        _ dirs: [String],
+        includeFinder: Bool = true
+    ) -> [DiscoveredApp] {
         let fm = FileManager.default
         var seenPaths = Set<String>()
-        var seenIDs = Set<String>()
         var found: [DiscoveredApp] = []
 
         func considerApp(at url: URL) {
@@ -151,30 +148,28 @@ final class AppDiscovery {
             let path = resolved.path
             guard !seenPaths.contains(path) else { return }
             guard let app = inspectBundle(at: resolved) else { return }
-            // Keep first seen if duplicate bundle IDs exist (e.g. /Applications wins over nested copies).
-            if let bid = app.bundleIdentifier, seenIDs.contains(bid) {
-                return
-            }
             seenPaths.insert(path)
-            if let bid = app.bundleIdentifier {
-                seenIDs.insert(bid)
-            }
             found.append(app)
         }
 
         func walk(_ dirURL: URL, depth: Int) {
             guard depth <= 2 else { return }
+            // Do not pass `.skipsHiddenFiles`: macOS marks some bundled system app symlinks
+            // (such as `/Applications/Safari.app`) with UF_HIDDEN. Skip dotfiles by name instead.
             guard let items = try? fm.contentsOfDirectory(
                 at: dirURL,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
+                options: []
             ) else {
                 return
             }
 
             for item in items {
-                let ext = item.pathExtension.lowercased()
-                if ext == "app" {
+                let name = item.lastPathComponent
+                if name.hasPrefix(".") {
+                    continue
+                }
+                if item.pathExtension.lowercased() == "app" {
                     considerApp(at: item)
                     continue
                 }
@@ -193,27 +188,39 @@ final class AppDiscovery {
             }
         }
 
-        if fm.fileExists(atPath: finderPath) {
+        if includeFinder && fm.fileExists(atPath: finderPath) {
             considerApp(at: URL(fileURLWithPath: finderPath))
         }
 
         return found
     }
 
-    private static func inspectBundle(at url: URL) -> DiscoveredApp? {
+    nonisolated static func displayName(for url: URL) -> String {
+        let raw = FileManager.default.displayName(atPath: url.path)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.lowercased().hasSuffix(".app") {
+            return String(raw.dropLast(4))
+        }
+        return raw
+    }
+
+    nonisolated static func inspectBundle(at url: URL) -> DiscoveredApp? {
         let filenameStem = url.deletingPathExtension().lastPathComponent
         let plistURL = url.appendingPathComponent("Contents/Info.plist")
         let plist = NSDictionary(contentsOf: plistURL) as? [String: Any]
 
         let bundleID = plist?["CFBundleIdentifier"] as? String
-        let displayName = (plist?["CFBundleDisplayName"] as? String)?
+        let infoDisplayName = (plist?["CFBundleDisplayName"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let bundleName = (plist?["CFBundleName"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finderName = displayName(for: url)
 
         let primaryName: String
-        if let displayName, !displayName.isEmpty {
-            primaryName = displayName
+        if !finderName.isEmpty {
+            primaryName = finderName
+        } else if let infoDisplayName, !infoDisplayName.isEmpty {
+            primaryName = infoDisplayName
         } else if !filenameStem.isEmpty {
             primaryName = filenameStem
         } else if let bundleName, !bundleName.isEmpty {
@@ -223,18 +230,22 @@ final class AppDiscovery {
         }
 
         var keywords: [String] = []
-        if !filenameStem.isEmpty, filenameStem.caseInsensitiveCompare(primaryName) != .orderedSame {
-            keywords.append(filenameStem)
-        }
-        if let bundleName,
-           !bundleName.isEmpty,
-           bundleName.caseInsensitiveCompare(primaryName) != .orderedSame,
-           !keywords.contains(where: { $0.caseInsensitiveCompare(bundleName) == .orderedSame })
-        {
-            keywords.append(bundleName)
+        func addKeyword(_ candidate: String?) {
+            guard let candidate, !candidate.isEmpty else { return }
+            if candidate.caseInsensitiveCompare(primaryName) == .orderedSame { return }
+            if keywords.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                return
+            }
+            keywords.append(candidate)
         }
 
-        let stableID = bundleID.map { "app:\($0)" } ?? "app:\(url.path)"
+        addKeyword(filenameStem)
+        addKeyword(infoDisplayName)
+        addKeyword(bundleName)
+
+        // Use canonical resolved path so apps sharing a bundle ID (e.g. Xcode & Xcode-beta)
+        // never collide in discovery or frecency.
+        let stableID = "app:\(url.path)"
 
         return DiscoveredApp(
             id: stableID,

@@ -15,6 +15,11 @@ pub extern "C" fn glint_engine_new() -> *mut GlintEngine {
     Box::into_raw(boxed)
 }
 
+/// Frees an engine previously allocated by `glint_engine_new`.
+///
+/// # Safety
+/// `engine` must either be null or a valid pointer returned by `glint_engine_new` that has not
+/// been freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_free(engine: *mut GlintEngine) {
     if !engine.is_null() {
@@ -22,6 +27,10 @@ pub unsafe extern "C" fn glint_engine_free(engine: *mut GlintEngine) {
     }
 }
 
+/// Returns the resolved configuration snapshot serialized as JSON.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_get_config_json(engine: *const GlintEngine) -> *mut c_char {
     let Some(engine) = (unsafe { engine.as_ref() }) else {
@@ -30,6 +39,10 @@ pub unsafe extern "C" fn glint_engine_get_config_json(engine: *const GlintEngine
     json_to_c_string(&engine.inner.config_snapshot())
 }
 
+/// Reloads config and snippets if their modification times changed, returning a JSON report.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_reload_if_changed_json(
     engine: *mut GlintEngine,
@@ -41,6 +54,10 @@ pub unsafe extern "C" fn glint_engine_reload_if_changed_json(
     json_to_c_string(&report)
 }
 
+/// Forces a reload of config and snippets, returning a JSON report.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_force_reload_json(engine: *mut GlintEngine) -> *mut c_char {
     let Some(engine) = (unsafe { engine.as_mut() }) else {
@@ -50,6 +67,11 @@ pub unsafe extern "C" fn glint_engine_force_reload_json(engine: *mut GlintEngine
     json_to_c_string(&report)
 }
 
+/// Replaces the engine's known application list from a JSON array of `AppEntry`.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `apps_json` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_set_apps_json(
     engine: *mut GlintEngine,
@@ -66,6 +88,11 @@ pub unsafe extern "C" fn glint_engine_set_apps_json(
     }
 }
 
+/// Searches apps and snippets for `query` and returns a JSON array of `SearchResult`.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `query` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_search_json(
     engine: *const GlintEngine,
@@ -79,11 +106,13 @@ pub unsafe extern "C" fn glint_engine_search_json(
     json_to_c_string(&results)
 }
 
+/// Records a use of `item_id` in the frecency store and persists it to disk.
+///
+/// # Safety
+/// `engine` must be null or a valid, exclusively accessed pointer to a live `GlintEngine`.
+/// `item_id` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glint_engine_record_use(
-    engine: *mut GlintEngine,
-    item_id: *const c_char,
-) {
+pub unsafe extern "C" fn glint_engine_record_use(engine: *mut GlintEngine, item_id: *const c_char) {
     let Some(engine) = (unsafe { engine.as_mut() }) else {
         return;
     };
@@ -92,22 +121,35 @@ pub unsafe extern "C" fn glint_engine_record_use(
     }
 }
 
+/// Renders the snippet identified by `snippet_id`, expanding placeholders.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `snippet_id` and `clipboard_utf8` must be null or valid NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_render_snippet(
     engine: *const GlintEngine,
-    snippet_index: usize,
+    snippet_id: *const c_char,
     clipboard_utf8: *const c_char,
 ) -> *mut c_char {
     let Some(engine) = (unsafe { engine.as_ref() }) else {
         return ptr::null_mut();
     };
+    let Some(id) = (unsafe { c_str_to_str(snippet_id) }) else {
+        return ptr::null_mut();
+    };
     let clipboard = unsafe { c_str_to_str(clipboard_utf8) };
-    let Some(rendered) = engine.inner.render_snippet(snippet_index, clipboard) else {
+    let Some(rendered) = engine.inner.render_snippet_by_id(id, clipboard) else {
         return ptr::null_mut();
     };
     string_to_c_char(rendered)
 }
 
+/// Resolves effective application search directories from config or `defaults_json`.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer to a live `GlintEngine`.
+/// `defaults_json` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_engine_effective_app_dirs_json(
     engine: *const GlintEngine,
@@ -128,6 +170,11 @@ pub unsafe extern "C" fn glint_engine_effective_app_dirs_json(
     json_to_c_string(&dirs)
 }
 
+/// Frees a C string previously returned by this library.
+///
+/// # Safety
+/// `ptr` must either be null or a pointer returned by a `glint_engine_*` function that has not
+/// been freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glint_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -170,13 +217,20 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn ffi_roundtrip_search_and_config() {
+    fn ffi_roundtrip_search_config_and_snippet_by_id() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = env::temp_dir().join(format!("glint-ffi-test-{nanos}"));
-        let paths = Paths::from_roots(root.join("cfg"), root.join("data"), Some(root.clone()));
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("snippets.toml"),
+            "[[snippet]]\nname = \"Hi\"\nkeyword = \"hi\"\ncontent = \"Hello {{clipboard}}\"\n",
+        )
+        .unwrap();
+        let paths = Paths::from_roots(cfg_dir, root.join("data"), Some(root.clone()));
 
         let engine = Box::into_raw(Box::new(GlintEngine {
             inner: Engine::new(paths),
@@ -187,6 +241,8 @@ mod tests {
         )
         .unwrap();
         let query = CString::new("saf").unwrap();
+        let snippet_id = CString::new("snippet:kw:hi").unwrap();
+        let clipboard = CString::new("Glint").unwrap();
 
         unsafe {
             glint_engine_set_apps_json(engine, apps_json.as_ptr());
@@ -202,6 +258,13 @@ mod tests {
             let res_str = CStr::from_ptr(res_ptr).to_str().unwrap();
             assert!(res_str.contains("Safari"));
             glint_string_free(res_ptr);
+
+            let rendered_ptr =
+                glint_engine_render_snippet(engine, snippet_id.as_ptr(), clipboard.as_ptr());
+            assert!(!rendered_ptr.is_null());
+            let rendered_str = CStr::from_ptr(rendered_ptr).to_str().unwrap();
+            assert_eq!(rendered_str, "Hello Glint");
+            glint_string_free(rendered_ptr);
 
             glint_engine_free(engine);
         }

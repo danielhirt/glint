@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let core = CoreBridge()
     private let discovery = AppDiscovery()
     private let hotkeyManager = HotkeyManager()
@@ -10,20 +10,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem?
     private var activeHotkey: HotkeySpec?
+    private var hotkeyWarning: String?
     private var previousApp: NSRunningApplication?
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    public override init() {
+        super.init()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupSignalHandlers()
         wirePanelCallbacks()
 
         let snapshot = core.configSnapshot()
         applySnapshot(snapshot, forceAppRescan: true)
+        if let warning = combinedWarning(coreWarning: snapshot.warning) {
+            fputs("Glint: \(warning)\n", stderr)
+        }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    public func applicationWillTerminate(_ notification: Notification) {
         hotkeyManager.unregister()
     }
 
@@ -75,14 +83,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if registered {
                 activeHotkey = snapshot.parsedHotkey
+                hotkeyWarning = nil
             } else {
-                fputs("Glint: failed to register hotkey '\(snapshot.config.hotkey)'\n", stderr)
+                let message = "failed to register hotkey '\(snapshot.config.hotkey)'"
+                hotkeyWarning = message
+                fputs("Glint: \(message)\n", stderr)
             }
         }
 
         let appDirs = core.effectiveAppDirs(defaults: AppDiscovery.defaultAppDirs)
         let apps = discovery.scanIfNeeded(dirs: appDirs, force: forceAppRescan)
         core.setApps(apps)
+    }
+
+    private func combinedWarning(coreWarning: String?) -> String? {
+        let parts = [coreWarning, hotkeyWarning].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
 
     private func updateMenuBarItem(visible: Bool) {
@@ -151,8 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let initial = core.search("")
         panelController.show(initialResults: initial)
 
-        if let warning = report.warning {
-            panelController.showTransientStatus("Config warning: \(warning)", duration: 4.0)
+        if let warning = combinedWarning(coreWarning: report.warning ?? snapshot.warning) {
+            panelController.showTransientStatus("Warning: \(warning)", duration: 4.5)
         }
     }
 
@@ -165,9 +181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             discovery.launchOrFocus(path: path)
 
         case .snippet:
-            guard let index = result.snippetIndex else { return }
             let clipboard = pasteService.currentClipboardString()
-            guard let expanded = core.renderSnippet(index: index, clipboard: clipboard) else { return }
+            guard let expanded = core.renderSnippet(id: result.id, clipboard: clipboard) else { return }
             core.recordUse(id: result.id)
             let target = previousApp
             let outcome = pasteService.paste(expanded, into: target)
@@ -175,10 +190,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .pasted:
                 panelController.hide()
             case .copiedOnlyNeedsAccessibility:
-                panelController.showTransientStatus("Copied to clipboard (grant Accessibility for auto-paste)", duration: 2.5)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                    self?.panelController.hide()
-                }
+                panelController.showTransientStatus(
+                    "Copied to clipboard (grant Accessibility for auto-paste)",
+                    duration: 2.5
+                )
+                panelController.hideAfter(delay: 0.9)
             }
         }
     }
@@ -191,15 +207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             discovery.revealInFinder(path: path)
 
         case .snippet:
-            guard let index = result.snippetIndex else { return }
             let clipboard = pasteService.currentClipboardString()
-            guard let expanded = core.renderSnippet(index: index, clipboard: clipboard) else { return }
+            guard let expanded = core.renderSnippet(id: result.id, clipboard: clipboard) else { return }
             core.recordUse(id: result.id)
             pasteService.copyToClipboard(expanded)
             panelController.showTransientStatus("Copied to clipboard", duration: 1.5)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.panelController.hide()
-            }
+            panelController.hideAfter(delay: 0.35)
         }
     }
 
@@ -207,9 +220,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let report = core.forceReload()
         let snapshot = core.configSnapshot()
         applySnapshot(snapshot, forceAppRescan: true)
+
+        if panelController.isVisible {
+            let refreshed = core.search(panelController.currentQuery)
+            panelController.updateResults(refreshed)
+        }
+
         if showStatus && panelController.isVisible {
-            if let warning = report.warning {
-                panelController.showTransientStatus("Reload error: \(warning)", duration: 4.0)
+            if let warning = combinedWarning(coreWarning: report.warning ?? snapshot.warning) {
+                panelController.showTransientStatus("Warning: \(warning)", duration: 4.5)
             } else {
                 panelController.showTransientStatus("Reloaded config, snippets, and apps")
             }

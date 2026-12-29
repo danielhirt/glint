@@ -20,7 +20,7 @@ char *glint_engine_search_json(const GlintEngine *engine, const char *query);
 void glint_engine_record_use(GlintEngine *engine, const char *item_id);
 char *glint_engine_render_snippet(
     const GlintEngine *engine,
-    size_t snippet_index,
+    const char *snippet_id,
     const char *clipboard_utf8
 );
 char *glint_engine_effective_app_dirs_json(

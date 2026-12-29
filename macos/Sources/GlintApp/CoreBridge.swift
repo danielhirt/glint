@@ -53,6 +53,7 @@ struct ConfigSnapshot: Decodable {
     let configFile: String
     let snippetsFile: String
     let frecencyFile: String
+    let warning: String?
 
     enum CodingKeys: String, CodingKey {
         case config
@@ -60,6 +61,7 @@ struct ConfigSnapshot: Decodable {
         case configFile = "config_file"
         case snippetsFile = "snippets_file"
         case frecencyFile = "frecency_file"
+        case warning
     }
 }
 
@@ -104,7 +106,6 @@ struct SearchResult: Decodable, Equatable {
     let path: String?
     let isRunning: Bool
     let keyword: String?
-    let snippetIndex: Int?
     let matchIndices: [Int]
     let score: Int64
 
@@ -116,7 +117,6 @@ struct SearchResult: Decodable, Equatable {
         case path
         case isRunning = "is_running"
         case keyword
-        case snippetIndex = "snippet_index"
         case matchIndices = "match_indices"
         case score
     }
@@ -187,13 +187,15 @@ final class CoreBridge {
         }
     }
 
-    func renderSnippet(index: Int, clipboard: String?) -> String? {
-        if let clipboard {
-            return clipboard.withCString { clipPtr in
-                takeString(glint_engine_render_snippet(handle, index, clipPtr))
+    func renderSnippet(id: String, clipboard: String?) -> String? {
+        id.withCString { idPtr in
+            if let clipboard {
+                return clipboard.withCString { clipPtr in
+                    takeString(glint_engine_render_snippet(handle, idPtr, clipPtr))
+                }
             }
+            return takeString(glint_engine_render_snippet(handle, idPtr, nil))
         }
-        return takeString(glint_engine_render_snippet(handle, index, nil))
     }
 
     func effectiveAppDirs(defaults: [String]) -> [String] {

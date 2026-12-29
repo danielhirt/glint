@@ -1,7 +1,10 @@
 use crate::frecency::FrecencyStore;
 use crate::fuzzy::fuzzy_match;
-use crate::snippets::Snippet;
+use crate::snippets::IndexedSnippet;
 use serde::{Deserialize, Serialize};
+
+const TIER_NORMAL: u8 = 1;
+const TIER_EXACT_KEYWORD: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppEntry {
@@ -30,15 +33,19 @@ pub struct SearchResult {
     pub path: Option<String>,
     pub is_running: bool,
     pub keyword: Option<String>,
-    pub snippet_index: Option<usize>,
     pub match_indices: Vec<usize>,
     pub score: i64,
+}
+
+struct RankedResult {
+    tier: u8,
+    result: SearchResult,
 }
 
 pub fn search_items(
     raw_query: &str,
     apps: &[AppEntry],
-    snippets: &[Snippet],
+    snippets: &[IndexedSnippet],
     frecency: &FrecencyStore,
     now_secs: i64,
     limit: usize,
@@ -54,29 +61,27 @@ pub fn search_items(
         (false, trimmed.trim())
     };
 
-    let mut results = Vec::new();
+    let mut ranked = Vec::new();
 
     if !snippets_only {
         for app in apps {
-            let frecency_bonus = frecency_bonus_for(frecency.score_at(&app.id, now_secs));
-            let running_bonus = if app.is_running {
-                if query.is_empty() { 45 } else { 25 }
-            } else {
-                0
-            };
-
+            let frecency_score = frecency.score_at(&app.id, now_secs);
             if query.is_empty() {
-                results.push(SearchResult {
-                    id: app.id.clone(),
-                    kind: ItemKind::App,
-                    title: app.name.clone(),
-                    subtitle: app.path.clone(),
-                    path: Some(app.path.clone()),
-                    is_running: app.is_running,
-                    keyword: None,
-                    snippet_index: None,
-                    match_indices: Vec::new(),
-                    score: frecency_bonus + running_bonus,
+                let frecency_bonus = empty_query_frecency_bonus(frecency_score);
+                let running_bonus = if app.is_running { 45 } else { 0 };
+                ranked.push(RankedResult {
+                    tier: TIER_NORMAL,
+                    result: SearchResult {
+                        id: app.id.clone(),
+                        kind: ItemKind::App,
+                        title: app.name.clone(),
+                        subtitle: app.path.clone(),
+                        path: Some(app.path.clone()),
+                        is_running: app.is_running,
+                        keyword: None,
+                        match_indices: Vec::new(),
+                        score: frecency_bonus + running_bonus,
+                    },
                 });
                 continue;
             }
@@ -95,97 +100,132 @@ pub fn search_items(
                 (None, None) => continue,
             };
 
-            results.push(SearchResult {
-                id: app.id.clone(),
-                kind: ItemKind::App,
-                title: app.name.clone(),
-                subtitle: app.path.clone(),
-                path: Some(app.path.clone()),
-                is_running: app.is_running,
-                keyword: None,
-                snippet_index: None,
-                match_indices,
-                score: base_score + frecency_bonus + running_bonus,
+            let frecency_bonus = active_query_frecency_bonus(frecency_score);
+            let running_bonus = if app.is_running { 10 } else { 0 };
+
+            ranked.push(RankedResult {
+                tier: TIER_NORMAL,
+                result: SearchResult {
+                    id: app.id.clone(),
+                    kind: ItemKind::App,
+                    title: app.name.clone(),
+                    subtitle: app.path.clone(),
+                    path: Some(app.path.clone()),
+                    is_running: app.is_running,
+                    keyword: None,
+                    match_indices,
+                    score: base_score + frecency_bonus + running_bonus,
+                },
             });
         }
     }
 
-    for (index, snippet) in snippets.iter().enumerate() {
-        let id = snippet.stable_id(index);
-        let frecency_bonus = frecency_bonus_for(frecency.score_at(&id, now_secs));
+    for entry in snippets {
+        let snippet = &entry.snippet;
+        let frecency_score = frecency.score_at(&entry.id, now_secs);
         let keyword = snippet.normalized_keyword().map(str::to_string);
 
         if query.is_empty() {
-            // In unified empty query, only surface snippets that have been used before
-            // (so the default view stays focused on apps, while `;` shows all snippets).
+            let frecency_bonus = empty_query_frecency_bonus(frecency_score);
             if !snippets_only && frecency_bonus == 0 {
                 continue;
             }
-            results.push(SearchResult {
-                id,
-                kind: ItemKind::Snippet,
-                title: snippet.name.clone(),
-                subtitle: snippet.preview(),
-                path: None,
-                is_running: false,
-                keyword,
-                snippet_index: Some(index),
-                match_indices: Vec::new(),
-                score: frecency_bonus,
+            ranked.push(RankedResult {
+                tier: TIER_NORMAL,
+                result: SearchResult {
+                    id: entry.id.clone(),
+                    kind: ItemKind::Snippet,
+                    title: snippet.name.clone(),
+                    subtitle: snippet.preview(),
+                    path: None,
+                    is_running: false,
+                    keyword,
+                    match_indices: Vec::new(),
+                    score: frecency_bonus,
+                },
             });
             continue;
         }
 
         let name_match = fuzzy_match(query, &snippet.name);
-        let keyword_score = keyword.as_deref().and_then(|kw| {
-            if kw.eq_ignore_ascii_case(query) {
-                Some(900)
-            } else {
-                fuzzy_match(query, kw).map(|m| m.score + 40)
-            }
-        });
+        let exact_keyword = keyword
+            .as_deref()
+            .is_some_and(|kw| kw.eq_ignore_ascii_case(query));
 
-        let (base_score, match_indices) = match (name_match, keyword_score) {
+        let keyword_fuzzy_score = if exact_keyword {
+            Some(900)
+        } else {
+            keyword
+                .as_deref()
+                .and_then(|kw| fuzzy_match(query, kw).map(|m| m.score + 32))
+        };
+
+        let (base_score, match_indices) = match (name_match, keyword_fuzzy_score) {
             (Some(nm), Some(ks)) if ks > nm.score => (ks, nm.positions),
             (Some(nm), _) => (nm.score, nm.positions),
             (None, Some(ks)) => (ks, Vec::new()),
             (None, None) => continue,
         };
 
-        results.push(SearchResult {
-            id,
-            kind: ItemKind::Snippet,
-            title: snippet.name.clone(),
-            subtitle: snippet.preview(),
-            path: None,
-            is_running: false,
-            keyword,
-            snippet_index: Some(index),
-            match_indices,
-            score: base_score + frecency_bonus,
+        let tier = if exact_keyword {
+            TIER_EXACT_KEYWORD
+        } else {
+            TIER_NORMAL
+        };
+        let frecency_bonus = active_query_frecency_bonus(frecency_score);
+
+        ranked.push(RankedResult {
+            tier,
+            result: SearchResult {
+                id: entry.id.clone(),
+                kind: ItemKind::Snippet,
+                title: snippet.name.clone(),
+                subtitle: snippet.preview(),
+                path: None,
+                is_running: false,
+                keyword,
+                match_indices,
+                score: base_score + frecency_bonus,
+            },
         });
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.is_running.cmp(&a.is_running))
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    ranked.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.result.score.cmp(&a.result.score))
+            .then_with(|| b.result.is_running.cmp(&a.result.is_running))
+            .then_with(|| {
+                a.result
+                    .title
+                    .to_lowercase()
+                    .cmp(&b.result.title.to_lowercase())
+            })
     });
-    results.truncate(limit);
-    results
+    ranked.truncate(limit);
+    ranked.into_iter().map(|r| r.result).collect()
 }
 
-fn frecency_bonus_for(frecency: f64) -> i64 {
+fn empty_query_frecency_bonus(frecency: f64) -> i64 {
     if frecency <= 0.0 {
         return 0;
     }
     ((frecency + 1.0).ln() * 65.0).round() as i64
 }
 
+/// Capped frecency boost during active search so usage history breaks close ties
+/// without overpowering stronger prefix/boundary matches.
+fn active_query_frecency_bonus(frecency: f64) -> i64 {
+    if frecency <= 0.0 {
+        return 0;
+    }
+    ((frecency + 1.0).ln() * 14.0).round().min(36.0) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snippets::{Snippet, index_snippets};
 
     fn sample_apps() -> Vec<AppEntry> {
         vec![
@@ -213,8 +253,8 @@ mod tests {
         ]
     }
 
-    fn sample_snippets() -> Vec<Snippet> {
-        vec![
+    fn sample_snippets() -> Vec<IndexedSnippet> {
+        index_snippets(vec![
             Snippet {
                 name: "Email Sign-off".into(),
                 keyword: Some("sig".into()),
@@ -225,7 +265,7 @@ mod tests {
                 keyword: Some("today".into()),
                 content: "{{date}}".into(),
             },
-        ]
+        ])
     }
 
     #[test]
@@ -240,7 +280,7 @@ mod tests {
         let results = search_items("", &apps, &snippets, &frecency, now, 8);
         assert_eq!(results[0].title, "Safari");
         assert_eq!(results[1].title, "Terminal");
-        assert_eq!(results.len(), 3); // Unused snippets stay out of empty unified view
+        assert_eq!(results.len(), 3);
     }
 
     #[test]
@@ -259,22 +299,54 @@ mod tests {
     }
 
     #[test]
-    fn exact_snippet_keyword_ranks_first() {
-        let mut apps = sample_apps();
-        apps.push(AppEntry {
-            id: "com.example.Signal".into(),
-            name: "Signal".into(),
-            path: "/Applications/Signal.app".into(),
-            is_running: true,
-            keywords: vec![],
-        });
-        let snippets = sample_snippets();
-        let frecency = FrecencyStore::default();
+    fn exact_snippet_keyword_always_beats_heavily_used_running_app() {
+        let apps = sample_apps();
+        let snippets = index_snippets(vec![Snippet {
+            name: "Terminal Greeting".into(),
+            keyword: Some("terminal".into()),
+            content: "echo hi".into(),
+        }]);
+        let mut frecency = FrecencyStore::default();
+        let now = 1_700_000_000;
+        for day in 0..10 {
+            for _ in 0..5 {
+                frecency.record_at("com.apple.Terminal", now - day * 86_400);
+            }
+        }
 
-        let results = search_items("sig", &apps, &snippets, &frecency, 1_700_000_000, 8);
+        let results = search_items("terminal", &apps, &snippets, &frecency, now, 8);
         assert_eq!(results[0].kind, ItemKind::Snippet);
-        assert_eq!(results[0].title, "Email Sign-off");
-        assert_eq!(results[1].title, "Signal");
+        assert_eq!(results[0].title, "Terminal Greeting");
+        assert_eq!(results[1].title, "Terminal");
+    }
+
+    #[test]
+    fn prefix_match_beats_weak_middle_match_even_with_frecency() {
+        let apps = vec![
+            AppEntry {
+                id: "com.apple.Notes".into(),
+                name: "Notes".into(),
+                path: "/System/Applications/Notes.app".into(),
+                is_running: true,
+                keywords: vec![],
+            },
+            AppEntry {
+                id: "com.apple.Terminal".into(),
+                name: "Terminal".into(),
+                path: "/System/Applications/Utilities/Terminal.app".into(),
+                is_running: false,
+                keywords: vec![],
+            },
+        ];
+        let mut frecency = FrecencyStore::default();
+        let now = 1_700_000_000;
+        for day in 0..14 {
+            frecency.record_at("com.apple.Notes", now - day * 86_400);
+        }
+
+        let results = search_items("te", &apps, &[], &frecency, now, 8);
+        assert_eq!(results[0].title, "Terminal");
+        assert_eq!(results[1].title, "Notes");
     }
 
     #[test]

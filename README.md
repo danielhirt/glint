@@ -4,7 +4,7 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
 
 ## What Glint does
 
-- **App launcher and switcher:** Press a global hotkey (default `Option+Space`) to open a floating panel, fuzzy-search installed `.app` bundles, and launch or focus an app. Frequently and recently used apps rank higher automatically.
+- **App launcher and switcher:** Press a global hotkey (default `Option+Space`) to open a floating panel, fuzzy-search installed `.app` bundles (accent-insensitive), and launch or focus an app. Frequently and recently used apps rank higher automatically.
 - **Local snippets:** Store plain text snippets in `~/.config/glint/snippets.toml`, search them in the same palette (or prefix your query with `;` to filter to snippets), and paste or copy them.
 - **Zero background noise:** Glint doesn't register a Login Item, create extra macOS keychains, or run background file watchers. It checks file modification times when you open the panel and reloads changed config or snippets on demand.
 
@@ -16,7 +16,7 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
 
 ## Build and run
 
-1. Run the core tests:
+1. Run the Rust and Swift tests:
 
    ```sh
    make test
@@ -28,13 +28,13 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
    make app
    ```
 
-3. Launch Glint:
+3. Launch Glint (replacing any running instance):
 
    ```sh
    make run
    ```
 
-To remove build outputs, run `make clean`. If you want Glint in `/Applications`, copy `build/Glint.app` there yourself.
+To remove build outputs, run `make clean`. To check formatting and lints, run `make lint`. If you want Glint in `/Applications`, copy `build/Glint.app` there yourself.
 
 ## Keyboard controls
 
@@ -46,11 +46,17 @@ To remove build outputs, run `make clean`. If you want Glint in `/Applications`,
 - **Reload config, snippets, and apps:** `Cmd+R`
 - **Close panel:** `Esc`
 
-If you want `Return` to paste snippets directly into the previous app, grant Glint Accessibility access in **System Settings > Privacy & Security > Accessibility**. Without Accessibility access, Glint copies the expanded snippet to your clipboard and leaves pasting to you.
+If you want `Return` to paste snippets directly into the previous app, grant Glint Accessibility access in **System Settings > Privacy & Security > Accessibility**. After pasting, Glint restores your previous clipboard contents. Without Accessibility access, Glint copies the expanded snippet to your clipboard and leaves pasting to you.
+
+> If you rebuild Glint frequently and want macOS to keep your Accessibility grant across rebuilds, sign with a local code-signing certificate instead of the default ad-hoc signature:
+>
+> ```sh
+> make app CODESIGN_IDENTITY="Your Local Cert Name"
+> ```
 
 ## Configuration
 
-Glint reads OS-agnostic configuration from `$XDG_CONFIG_HOME/glint` (default `~/.config/glint`) and stores frecency data in `$XDG_DATA_HOME/glint/frecency.json` (default `~/.local/share/glint/frecency.json`). Both config files are optional; Glint uses defaults when they don't exist.
+Glint reads OS-agnostic configuration from `~/.config/glint` and stores frecency data in `~/.local/share/glint/frecency.json`. If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set in Glint's process environment (for example when launched from a shell or on Linux), Glint uses those directories instead. Both config files are optional; Glint uses defaults when they don't exist.
 
 ### `~/.config/glint/config.toml`
 
@@ -66,7 +72,7 @@ theme = "system" # "system", "dark", or "light"
 show_menu_bar_icon = true
 ```
 
-Supported hotkey modifiers are `cmd`, `alt` (or `option`), `ctrl`, and `shift`, combined with letters, digits, `space`, `return`, `tab`, `escape`, `f1`–`f12`, or punctuation.
+Combine at least one of `cmd`, `alt` (or `option`), or `ctrl` (plus optional `shift`) with letters, digits, `space`, `return`, `tab`, `escape`, or punctuation, or bind a function key (`f1`–`f12`) with or without modifiers. If you choose a shortcut that macOS reserves (such as `cmd+space`), disable the conflicting macOS shortcut first.
 
 ### `~/.config/glint/snippets.toml`
 
@@ -84,11 +90,11 @@ keyword = "today"
 content = "{{date}}"
 ```
 
-Typing an exact `keyword` ranks that snippet first. Supported placeholders are `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`. Glint expands placeholders in a single pass, so placeholders inside clipboard text aren't re-expanded.
+Typing an exact `keyword` always ranks that snippet first. Supported placeholders are `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`. Glint expands placeholders in a single pass, so placeholders inside clipboard text aren't re-expanded.
 
 ## Architecture
 
-- `crates/glint-core`: Platform-agnostic Rust library for config parsing, fuzzy matching, frecency scoring, snippet rendering, and unified search ranking.
+- `crates/glint-core`: Platform-agnostic Rust library for config parsing, accent-insensitive fuzzy matching, frecency scoring, snippet rendering, and unified search ranking.
 - `crates/glint-ffi`: Minimal C ABI static library (`libglint_ffi.a`) and header (`include/glint_core.h`) bridging `glint-core` to non-Rust UI shells.
 - `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, running-app activation, and pasteboard actions.
 

@@ -7,7 +7,9 @@ final class HotkeyManager {
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
-    private let hotKeyID = EventHotKeyID(signature: 0x474C4E54, id: 1) // 'GLNT'
+    private var registeredSpec: HotkeySpec?
+    private var nextID: UInt32 = 1
+    private let signature: OSType = 0x474C4E54 // 'GLNT'
 
     init() {
         installHandlerIfNeeded()
@@ -18,24 +20,59 @@ final class HotkeyManager {
             UnregisterEventHotKey(ref)
             hotKeyRef = nil
         }
+        registeredSpec = nil
         Self.activeCallback = nil
     }
 
+    /// Registers `spec`. If registration fails, preserves the previously active hotkey so the
+    /// launcher never becomes unreachable after a bad config edit.
     @discardableResult
     func register(spec: HotkeySpec, onTrigger: @escaping @MainActor () -> Void) -> Bool {
-        unregister()
-
         guard let keyCode = Self.keyCode(for: spec.key) else {
             return false
         }
 
+        let previousSpec = registeredSpec
+        let previousCallback = Self.activeCallback
+        let previousRef = hotKeyRef
+
+        if let previousRef {
+            UnregisterEventHotKey(previousRef)
+            hotKeyRef = nil
+        }
+
+        if let newRef = registerCarbonHotKey(spec: spec, keyCode: keyCode) {
+            hotKeyRef = newRef
+            registeredSpec = spec
+            Self.activeCallback = onTrigger
+            return true
+        }
+
+        // Restore the prior hotkey if one was registered.
+        if let previousSpec,
+           let prevKeyCode = Self.keyCode(for: previousSpec.key),
+           let restoredRef = registerCarbonHotKey(spec: previousSpec, keyCode: prevKeyCode)
+        {
+            hotKeyRef = restoredRef
+            registeredSpec = previousSpec
+            Self.activeCallback = previousCallback
+        } else {
+            registeredSpec = nil
+            Self.activeCallback = nil
+        }
+        return false
+    }
+
+    private func registerCarbonHotKey(spec: HotkeySpec, keyCode: UInt32) -> EventHotKeyRef? {
         var carbonModifiers: UInt32 = 0
         if spec.modifiers.command { carbonModifiers |= UInt32(cmdKey) }
         if spec.modifiers.option { carbonModifiers |= UInt32(optionKey) }
         if spec.modifiers.control { carbonModifiers |= UInt32(controlKey) }
         if spec.modifiers.shift { carbonModifiers |= UInt32(shiftKey) }
 
-        Self.activeCallback = onTrigger
+        let hotKeyID = EventHotKeyID(signature: signature, id: nextID)
+        nextID &+= 1
+        if nextID == 0 { nextID = 1 }
 
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -46,13 +83,7 @@ final class HotkeyManager {
             0,
             &ref
         )
-
-        if status == noErr, let ref {
-            hotKeyRef = ref
-            return true
-        }
-        Self.activeCallback = nil
-        return false
+        return status == noErr ? ref : nil
     }
 
     private func installHandlerIfNeeded() {

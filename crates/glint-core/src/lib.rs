@@ -9,7 +9,7 @@ use config::{Config, HotkeySpec, Paths};
 use frecency::FrecencyStore;
 use search::{AppEntry, SearchResult, search_items};
 use serde::Serialize;
-use snippets::{RenderContext, Snippet, load_snippets, render_snippet};
+use snippets::{IndexedSnippet, RenderContext, load_snippets, render_snippet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,16 +28,20 @@ pub struct ResolvedConfigSnapshot {
     pub config_file: PathBuf,
     pub snippets_file: PathBuf,
     pub frecency_file: PathBuf,
+    pub warning: Option<String>,
 }
 
 pub struct Engine {
     paths: Paths,
     config: Config,
     apps: Vec<AppEntry>,
-    snippets: Vec<Snippet>,
+    snippets: Vec<IndexedSnippet>,
     frecency: FrecencyStore,
     config_mtime: Option<SystemTime>,
     snippets_mtime: Option<SystemTime>,
+    config_warning: Option<String>,
+    snippets_warning: Option<String>,
+    frecency_warning: Option<String>,
 }
 
 impl Engine {
@@ -48,13 +52,20 @@ impl Engine {
     pub fn new(paths: Paths) -> Self {
         let config_file = paths.config_file();
         let config_mtime = file_mtime(&config_file);
-        let config = Config::load_from(&config_file).unwrap_or_default();
+        let (config, config_warning) = match Config::load_with_warnings(&config_file) {
+            Ok(loaded) => (loaded.config, join_warnings(&loaded.warnings)),
+            Err(err) => (Config::default(), Some(err)),
+        };
 
         let snippets_file = config.resolved_snippets_path(&paths);
         let snippets_mtime = file_mtime(&snippets_file);
-        let snippets = load_snippets(&snippets_file).unwrap_or_default();
+        let (snippets, snippets_warning) = match load_snippets(&snippets_file) {
+            Ok(snips) => (snips, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
 
-        let frecency = FrecencyStore::load_from(&paths.frecency_file());
+        let (frecency, frecency_warning) =
+            FrecencyStore::load_from_with_warning(&paths.frecency_file());
 
         Self {
             paths,
@@ -64,6 +75,9 @@ impl Engine {
             frecency,
             config_mtime,
             snippets_mtime,
+            config_warning,
+            snippets_warning,
+            frecency_warning,
         }
     }
 
@@ -75,17 +89,35 @@ impl Engine {
         &self.config
     }
 
+    pub fn active_warning(&self) -> Option<String> {
+        let parts: Vec<&str> = [
+            self.config_warning.as_deref(),
+            self.snippets_warning.as_deref(),
+            self.frecency_warning.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+
     pub fn config_snapshot(&self) -> ResolvedConfigSnapshot {
-        let parsed_hotkey = self
-            .config
-            .parsed_hotkey()
-            .unwrap_or_else(|_| Config::default().parsed_hotkey().expect("default hotkey valid"));
+        let parsed_hotkey = self.config.parsed_hotkey().unwrap_or_else(|_| {
+            Config::default()
+                .parsed_hotkey()
+                .expect("default hotkey valid")
+        });
         ResolvedConfigSnapshot {
             config: self.config.clone(),
             parsed_hotkey,
             config_file: self.paths.config_file(),
             snippets_file: self.config.resolved_snippets_path(&self.paths),
             frecency_file: self.paths.frecency_file(),
+            warning: self.active_warning(),
         }
     }
 
@@ -98,7 +130,7 @@ impl Engine {
         self.apps = apps;
     }
 
-    pub fn snippets(&self) -> &[Snippet] {
+    pub fn snippets(&self) -> &[IndexedSnippet] {
         &self.snippets
     }
 
@@ -111,11 +143,8 @@ impl Engine {
     }
 
     fn reload(&mut self, force: bool) -> ReloadReport {
-        let mut report = ReloadReport {
-            config_reloaded: false,
-            snippets_reloaded: false,
-            warning: None,
-        };
+        let mut config_reloaded = false;
+        let mut snippets_reloaded = false;
 
         let config_file = self.paths.config_file();
         let current_cfg_mtime = file_mtime(&config_file);
@@ -123,13 +152,14 @@ impl Engine {
 
         if force || current_cfg_mtime != self.config_mtime {
             self.config_mtime = current_cfg_mtime;
-            match Config::load_from(&config_file) {
-                Ok(cfg) => {
-                    self.config = cfg;
-                    report.config_reloaded = true;
+            match Config::load_with_warnings(&config_file) {
+                Ok(loaded) => {
+                    self.config = loaded.config;
+                    self.config_warning = join_warnings(&loaded.warnings);
+                    config_reloaded = true;
                 }
                 Err(err) => {
-                    report.warning = Some(err);
+                    self.config_warning = Some(err);
                 }
             }
         }
@@ -143,17 +173,20 @@ impl Engine {
             match load_snippets(&snippets_file) {
                 Ok(snips) => {
                     self.snippets = snips;
-                    report.snippets_reloaded = true;
+                    self.snippets_warning = None;
+                    snippets_reloaded = true;
                 }
                 Err(err) => {
-                    if report.warning.is_none() {
-                        report.warning = Some(err);
-                    }
+                    self.snippets_warning = Some(err);
                 }
             }
         }
 
-        report
+        ReloadReport {
+            config_reloaded,
+            snippets_reloaded,
+            warning: self.active_warning(),
+        }
     }
 
     pub fn search(&self, query: &str, limit: Option<usize>) -> Vec<SearchResult> {
@@ -170,16 +203,30 @@ impl Engine {
 
     pub fn record_use(&mut self, item_id: &str) {
         self.frecency.record_at(item_id, now_unix_secs());
-        let _ = self.frecency.save_to(&self.paths.frecency_file());
+        if self.frecency.save_to(&self.paths.frecency_file()).is_ok() {
+            self.frecency_warning = None;
+        }
     }
 
-    pub fn render_snippet(&self, snippet_index: usize, clipboard: Option<&str>) -> Option<String> {
-        let snippet = self.snippets.get(snippet_index)?;
+    pub fn render_snippet_by_id(
+        &self,
+        snippet_id: &str,
+        clipboard: Option<&str>,
+    ) -> Option<String> {
+        let entry = self.snippets.iter().find(|s| s.id == snippet_id)?;
         let ctx = RenderContext {
             clipboard,
             now: Local::now(),
         };
-        Some(render_snippet(&snippet.content, &ctx))
+        Some(render_snippet(&entry.snippet.content, &ctx))
+    }
+}
+
+fn join_warnings(warnings: &[String]) -> Option<String> {
+    if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
     }
 }
 
@@ -213,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_searches_records_frecency_and_reloads_snippets() {
+    fn engine_searches_records_frecency_and_renders_by_stable_id_across_reloads() {
         let (root, paths) = temp_paths("lifecycle");
         fs::write(
             paths.default_snippets_file(),
@@ -246,8 +293,27 @@ content = "Hello {{clipboard}}!"
 
         let res = engine.search("hi", None);
         assert_eq!(res[0].title, "Greeting");
+        let greeting_id = res[0].id.clone();
+
+        fs::write(
+            paths.default_snippets_file(),
+            r#"
+[[snippet]]
+name = "First"
+keyword = "first"
+content = "Wrong snippet"
+
+[[snippet]]
+name = "Greeting"
+keyword = "hi"
+content = "Hello {{clipboard}}!"
+"#,
+        )
+        .unwrap();
+        let report = engine.force_reload();
+        assert!(report.snippets_reloaded);
         assert_eq!(
-            engine.render_snippet(res[0].snippet_index.unwrap(), Some("world")),
+            engine.render_snippet_by_id(&greeting_id, Some("world")),
             Some("Hello world!".to_string())
         );
 
@@ -255,9 +321,32 @@ content = "Hello {{clipboard}}!"
         let empty = engine.search("", None);
         assert_eq!(empty[0].title, "Notes");
 
-        // Verify frecency persisted to disk
         let engine2 = Engine::new(paths);
-        assert!(engine2.frecency.score_at("com.apple.Notes", now_unix_secs()) > 0.5);
+        assert!(
+            engine2
+                .frecency
+                .score_at("com.apple.Notes", now_unix_secs())
+                > 0.5
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn startup_and_reload_config_warnings_persist_until_fixed() {
+        let (root, paths) = temp_paths("warnings");
+        fs::write(paths.config_file(), "hotkey = [unclosed").unwrap();
+
+        let mut engine = Engine::new(paths.clone());
+        assert!(engine.config_snapshot().warning.is_some());
+        assert!(engine.reload_if_changed().warning.is_some());
+        assert!(engine.reload_if_changed().warning.is_some());
+
+        fs::write(paths.config_file(), "hotkey = \"cmd+shift+k\"\n").unwrap();
+        let fixed = engine.force_reload();
+        assert!(fixed.config_reloaded);
+        assert!(fixed.warning.is_none());
+        assert!(engine.config_snapshot().warning.is_none());
 
         let _ = fs::remove_dir_all(root);
     }

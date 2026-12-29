@@ -3,6 +3,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &["hotkey", "app_dirs", "snippets_path", "appearance"];
+const ALLOWED_APPEARANCE_KEYS: &[&str] = &["width", "max_results", "theme", "show_menu_bar_icon"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Paths {
     pub config_dir: PathBuf,
@@ -65,10 +68,10 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
         if let Some(home) = home {
             return home.to_path_buf();
         }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = home {
-            return home.join(rest);
-        }
+    } else if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(rest);
     }
     PathBuf::from(raw)
 }
@@ -130,19 +133,49 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadResult {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
 impl Config {
-    pub fn load_from(path: &Path) -> Result<Self, String> {
+    /// Loads config with non-fatal warnings for unknown keys or an invalid hotkey
+    /// (preserving all other valid settings when only the hotkey is invalid).
+    pub fn load_with_warnings(path: &Path) -> Result<ConfigLoadResult, String> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(ConfigLoadResult {
+                config: Self::default(),
+                warnings: Vec::new(),
+            });
         }
         let raw = fs::read_to_string(path)
             .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        let mut cfg: Self = toml::from_str(&raw)
+
+        let value: toml::Value = toml::from_str(&raw)
+            .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+
+        let mut warnings = collect_unknown_key_warnings(&value);
+
+        let mut cfg: Self = value
+            .try_into()
             .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
         cfg.appearance = cfg.appearance.normalized();
-        // Validate hotkey early so invalid configs report a clear error.
-        parse_hotkey(&cfg.hotkey)?;
-        Ok(cfg)
+
+        if let Err(err) = parse_hotkey(&cfg.hotkey) {
+            warnings.push(format!("{err}; using default hotkey 'alt+space'"));
+            cfg.hotkey = Self::default().hotkey;
+        }
+
+        Ok(ConfigLoadResult {
+            config: cfg,
+            warnings,
+        })
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        let loaded = Self::load_with_warnings(path)?;
+        Ok(loaded.config)
     }
 
     pub fn resolved_snippets_path(&self, paths: &Paths) -> PathBuf {
@@ -168,6 +201,37 @@ impl Config {
     }
 }
 
+fn collect_unknown_key_warnings(value: &toml::Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(table) = value.as_table() else {
+        return warnings;
+    };
+
+    let mut unknown_top: Vec<&str> = table
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ALLOWED_TOP_LEVEL_KEYS.contains(k))
+        .collect();
+    unknown_top.sort_unstable();
+    for key in unknown_top {
+        warnings.push(format!("unknown config key '{key}'"));
+    }
+
+    if let Some(appearance) = table.get("appearance").and_then(toml::Value::as_table) {
+        let mut unknown_app: Vec<&str> = appearance
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !ALLOWED_APPEARANCE_KEYS.contains(k))
+            .collect();
+        unknown_app.sort_unstable();
+        for key in unknown_app {
+            warnings.push(format!("unknown config key 'appearance.{key}'"));
+        }
+    }
+
+    warnings
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct HotkeyModifiers {
     pub command: bool,
@@ -179,6 +243,10 @@ pub struct HotkeyModifiers {
 impl HotkeyModifiers {
     pub fn any(self) -> bool {
         self.command || self.option || self.control || self.shift
+    }
+
+    pub fn has_non_shift(self) -> bool {
+        self.command || self.option || self.control
     }
 }
 
@@ -211,8 +279,9 @@ pub fn parse_hotkey(input: &str) -> Result<HotkeySpec, String> {
                 if key.is_some() {
                     return Err(format!("invalid hotkey '{input}': multiple keys specified"));
                 }
-                let normalized = normalize_key_name(other)
-                    .ok_or_else(|| format!("invalid hotkey '{input}': unsupported key '{other}'"))?;
+                let normalized = normalize_key_name(other).ok_or_else(|| {
+                    format!("invalid hotkey '{input}': unsupported key '{other}'")
+                })?;
                 key = Some(normalized.to_string());
             }
         }
@@ -220,9 +289,9 @@ pub fn parse_hotkey(input: &str) -> Result<HotkeySpec, String> {
 
     let key = key.ok_or_else(|| format!("invalid hotkey '{input}': missing key"))?;
     let is_function_key = key.starts_with('f') && key[1..].parse::<u8>().is_ok();
-    if !modifiers.any() && !is_function_key {
+    if !is_function_key && !modifiers.has_non_shift() {
         return Err(format!(
-            "invalid hotkey '{input}': must include at least one modifier (cmd, alt, ctrl, shift)"
+            "invalid hotkey '{input}': must include cmd, alt, or ctrl (shift alone is not allowed)"
         ));
     }
 
@@ -339,17 +408,67 @@ theme = "dark"
         )
         .unwrap();
 
-        let cfg = Config::load_from(&path).unwrap();
+        let loaded = Config::load_with_warnings(&path).unwrap();
+        assert!(loaded.warnings.is_empty());
+        let cfg = loaded.config;
         assert_eq!(cfg.hotkey, "cmd+shift+k");
         assert_eq!(cfg.appearance.width, 1200);
         assert_eq!(cfg.appearance.max_results, 1);
         assert_eq!(cfg.appearance.theme, Theme::Dark);
         assert!(cfg.appearance.show_menu_bar_icon);
 
-        let paths = Paths::from_roots(dir.clone(), dir.clone(), Some(PathBuf::from("/Users/alice")));
+        let paths = Paths::from_roots(
+            dir.clone(),
+            dir.clone(),
+            Some(PathBuf::from("/Users/alice")),
+        );
         assert_eq!(
             cfg.resolved_snippets_path(&paths),
             PathBuf::from("/Users/alice/notes/snippets.toml")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_hotkey_preserves_other_settings_and_warns() {
+        let dir = temp_dir("bad-hotkey");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            r#"
+hotkey = "shift+a"
+hotkye = "cmd+k"
+
+[appearance]
+width = 720
+theme = "dark"
+typo = true
+"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load_with_warnings(&path).unwrap();
+        assert_eq!(loaded.config.hotkey, "alt+space");
+        assert_eq!(loaded.config.appearance.width, 720);
+        assert_eq!(loaded.config.appearance.theme, Theme::Dark);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown config key 'hotkye'"))
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown config key 'appearance.typo'"))
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("shift alone is not allowed"))
         );
 
         let _ = fs::remove_dir_all(dir);
@@ -381,7 +500,13 @@ theme = "dark"
         assert!(!fn_key.modifiers.any());
         assert_eq!(fn_key.key, "f12");
 
+        let shift_fn = parse_hotkey("shift+f12").unwrap();
+        assert!(shift_fn.modifiers.shift);
+        assert_eq!(shift_fn.key, "f12");
+
         assert!(parse_hotkey("space").is_err());
+        assert!(parse_hotkey("shift+a").is_err());
+        assert!(parse_hotkey("shift+space").is_err());
         assert!(parse_hotkey("cmd+alt+").is_err());
         assert!(parse_hotkey("cmd+a+b").is_err());
         assert!(parse_hotkey("cmd+unknownkey").is_err());

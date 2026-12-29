@@ -10,7 +10,8 @@ private final class NonActivatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Mask only explicit shortcut modifiers so Caps Lock, Num Lock, or Fn don't disable bindings.
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
         if flags == .control, let chars = event.charactersIgnoringModifiers?.lowercased() {
             if chars == "n" {
@@ -215,6 +216,8 @@ private final class ResultRowCellView: NSTableCellView {
         }
     }
 
+    /// Highlights Unicode scalar indices returned by `glint-core`, using `unicodeScalars`
+    /// so combining marks (NFD) stay aligned with UTF-16 NSRange offsets.
     private func highlightedTitle(_ title: String, indices: [Int]) -> NSAttributedString {
         let baseFont = NSFont.systemFont(ofSize: 14, weight: .regular)
         let matchFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
@@ -229,9 +232,9 @@ private final class ResultRowCellView: NSTableCellView {
         guard !indices.isEmpty else { return attributed }
         let indexSet = Set(indices)
         var utf16Offset = 0
-        for (charIdx, ch) in title.enumerated() {
-            let len = ch.utf16.count
-            if indexSet.contains(charIdx) {
+        for (scalarIdx, scalar) in title.unicodeScalars.enumerated() {
+            let len = scalar.utf16.count
+            if indexSet.contains(scalarIdx) {
                 attributed.addAttributes(
                     [
                         .font: matchFont,
@@ -278,6 +281,7 @@ final class LauncherPanelController: NSObject,
     private var panelWidth: CGFloat = 640
     private var maxVisibleRows: Int = 8
     private var transientStatusResetWorkItem: DispatchWorkItem?
+    private var pendingHideWorkItem: DispatchWorkItem?
 
     private let searchBarHeight: CGFloat = 54
     private let rowHeight: CGFloat = 44
@@ -285,6 +289,10 @@ final class LauncherPanelController: NSObject,
 
     var isVisible: Bool {
         panel.isVisible
+    }
+
+    var currentQuery: String {
+        searchField.stringValue
     }
 
     override init() {
@@ -333,7 +341,6 @@ final class LauncherPanelController: NSObject,
 
         panel.contentView = visualEffect
 
-        // Search header
         let searchHeader = NSView()
         searchHeader.translatesAutoresizingMaskIntoConstraints = false
 
@@ -371,7 +378,6 @@ final class LauncherPanelController: NSObject,
         topDivider.wantsLayer = true
         topDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.3).cgColor
 
-        // Results table
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("result"))
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
@@ -389,6 +395,7 @@ final class LauncherPanelController: NSObject,
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
         scrollView.hasHorizontalScroller = false
         scrollView.borderType = .noBorder
 
@@ -500,6 +507,11 @@ final class LauncherPanelController: NSObject,
     }
 
     func show(initialResults: [SearchResult]) {
+        pendingHideWorkItem?.cancel()
+        pendingHideWorkItem = nil
+        transientStatusResetWorkItem?.cancel()
+        transientStatusResetWorkItem = nil
+
         searchField.stringValue = ""
         modePill.isHidden = true
         updateResults(initialResults)
@@ -510,9 +522,21 @@ final class LauncherPanelController: NSObject,
     }
 
     func hide() {
+        pendingHideWorkItem?.cancel()
+        pendingHideWorkItem = nil
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         onDismissed?()
+    }
+
+    func hideAfter(delay: TimeInterval) {
+        pendingHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingHideWorkItem = nil
+            self?.hide()
+        }
+        pendingHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func showTransientStatus(_ message: String, duration: TimeInterval = 2.2) {
@@ -543,32 +567,43 @@ final class LauncherPanelController: NSObject,
     }
 
     private func updatePanelFrame(reposition: Bool) {
+        let screen = reposition ? activeScreen() : (panel.screen ?? activeScreen())
+        let visibleFrame = screen.visibleFrame
+        let chromeHeight = searchBarHeight + 1 + 1 + footerHeight
+        let topAnchor = reposition
+            ? visibleFrame.maxY - (visibleFrame.height * 0.22)
+            : min(panel.frame.maxY, visibleFrame.maxY - 24)
+        let availableBelowTop = max(rowHeight * 3, topAnchor - visibleFrame.minY - 24 - chromeHeight)
+        let maxListHeight = min(availableBelowTop, visibleFrame.height * 0.72 - chromeHeight)
+
         let queryNotEmpty = !searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
         let visibleRows = min(results.count, maxVisibleRows)
-        let listHeight: CGFloat
+        let desiredListHeight: CGFloat
         if visibleRows > 0 {
-            listHeight = CGFloat(visibleRows) * rowHeight + 8
+            desiredListHeight = CGFloat(visibleRows) * rowHeight + 8
         } else if queryNotEmpty {
-            listHeight = 52
+            desiredListHeight = 52
         } else {
-            listHeight = 0
+            desiredListHeight = 0
         }
 
-        scrollHeightConstraint.constant = listHeight
-        let totalHeight = searchBarHeight + 1 + listHeight + 1 + footerHeight
+        let clampedListHeight = min(desiredListHeight, max(0, maxListHeight))
+        scrollView.hasVerticalScroller = desiredListHeight > clampedListHeight + 1
+        scrollHeightConstraint.constant = clampedListHeight
+
+        let totalHeight = chromeHeight + clampedListHeight
+        let clampedWidth = min(panelWidth, visibleFrame.width - 32)
 
         if reposition {
-            let screen = activeScreen()
-            let frame = screen.visibleFrame
-            let x = frame.midX - (panelWidth / 2)
-            let topAnchor = frame.maxY - (frame.height * 0.22)
-            let y = max(frame.minY + 24, topAnchor - totalHeight)
-            panel.setFrame(NSRect(x: x, y: y, width: panelWidth, height: totalHeight), display: true)
+            let x = visibleFrame.midX - (clampedWidth / 2)
+            let y = max(visibleFrame.minY + 24, topAnchor - totalHeight)
+            panel.setFrame(NSRect(x: x, y: y, width: clampedWidth, height: totalHeight), display: true)
         } else {
             let current = panel.frame
-            let newY = current.maxY - totalHeight
+            let clampedTop = min(current.maxY, visibleFrame.maxY - 24)
+            let newY = max(visibleFrame.minY + 24, clampedTop - totalHeight)
             panel.setFrame(
-                NSRect(x: current.minX, y: newY, width: panelWidth, height: totalHeight),
+                NSRect(x: current.minX, y: newY, width: clampedWidth, height: totalHeight),
                 display: true
             )
         }
@@ -650,7 +685,7 @@ final class LauncherPanelController: NSObject,
         }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             guard let item = selectedResult() else { return true }
-            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            let flags = NSApp.currentEvent?.modifierFlags.intersection([.command, .option, .control, .shift]) ?? []
             if flags.contains(.command) {
                 onSecondaryAction?(item)
             } else {

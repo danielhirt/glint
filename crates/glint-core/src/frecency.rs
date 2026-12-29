@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 7-day half-life in seconds.
 const HALF_LIFE_SECS: f64 = 7.0 * 86_400.0;
@@ -22,10 +23,42 @@ pub struct FrecencyStore {
 
 impl FrecencyStore {
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        Self::load_from_with_warning(path).0
+    }
+
+    /// Loads `frecency.json`. If the file exists but cannot be parsed, renames it to a
+    /// `.corrupt.<timestamp>` backup instead of letting the next save silently wipe it.
+    pub fn load_from_with_warning(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return (
+                    Self::default(),
+                    Some(format!("failed to read {}: {err}", path.display())),
+                );
+            }
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(store) => (store, None),
+            Err(err) => {
+                let backup = backup_corrupt_file(path);
+                let msg = match backup {
+                    Ok(backup_path) => format!(
+                        "corrupt frecency data ({err}); backed up to {}",
+                        backup_path.display()
+                    ),
+                    Err(backup_err) => {
+                        format!("corrupt frecency data ({err}); backup failed: {backup_err}")
+                    }
+                };
+                (Self::default(), Some(msg))
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
@@ -49,14 +82,11 @@ impl FrecencyStore {
     }
 
     pub fn record_at(&mut self, id: &str, now_secs: i64) {
-        let entry = self
-            .entries
-            .entry(id.to_string())
-            .or_insert(UsageRecord {
-                count: 0,
-                score: 0.0,
-                last_used: now_secs,
-            });
+        let entry = self.entries.entry(id.to_string()).or_insert(UsageRecord {
+            count: 0,
+            score: 0.0,
+            last_used: now_secs,
+        });
         let decayed = decay(entry.score, (now_secs - entry.last_used).max(0));
         entry.count = entry.count.saturating_add(1);
         entry.score = decayed + 1.0;
@@ -71,6 +101,34 @@ impl FrecencyStore {
     }
 }
 
+fn backup_corrupt_file(path: &Path) -> io::Result<std::path::PathBuf> {
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("frecency.json");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    for attempt in 0..100u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{base_name}.corrupt.{ts}")
+        } else {
+            format!("{base_name}.corrupt.{ts}.{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if !candidate.exists() {
+            fs::rename(path, &candidate)?;
+            return Ok(candidate);
+        }
+    }
+
+    let fallback = path.with_file_name(format!("{base_name}.corrupt"));
+    fs::rename(path, &fallback)?;
+    Ok(fallback)
+}
+
 fn decay(score: f64, elapsed_secs: i64) -> f64 {
     if score <= 0.0 {
         return 0.0;
@@ -82,7 +140,6 @@ fn decay(score: f64, elapsed_secs: i64) -> f64 {
 mod tests {
     use super::*;
     use std::env;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn halves_score_every_seven_days() {
@@ -103,7 +160,7 @@ mod tests {
         for _ in 0..5 {
             store.record_at("old", t0);
         }
-        let now = t0 + 35 * 86_400; // 5 half-lives later -> 5 / 32 = 0.156
+        let now = t0 + 35 * 86_400;
         store.record_at("recent", now);
         assert!(store.score_at("recent", now) > store.score_at("old", now));
     }
@@ -121,8 +178,42 @@ mod tests {
         store.record_at("app:terminal", 1_700_000_000);
         store.save_to(&path).unwrap();
 
-        let loaded = FrecencyStore::load_from(&path);
+        let (loaded, warning) = FrecencyStore::load_from_with_warning(&path);
+        assert!(warning.is_none());
         assert_eq!(loaded, store);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_frecency_file_is_backed_up_not_wiped() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("glint-frecency-corrupt-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frecency.json");
+        fs::write(&path, "{ not valid json").unwrap();
+
+        let (mut store, warning) = FrecencyStore::load_from_with_warning(&path);
+        assert!(store.entries.is_empty());
+        assert!(warning.as_deref().unwrap_or("").contains("backed up to"));
+        assert!(!path.exists());
+
+        store.record_at("app:safari", 1_700_000_000);
+        store.save_to(&path).unwrap();
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            "{ not valid json"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
