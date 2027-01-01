@@ -1,5 +1,6 @@
 # Rust
 /target/
+/linux/target/
 
 # Swift / Xcode
 /macos/.build/

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Glint
+Comment=Fast, local-first command launcher
+Exec=glint toggle
+Icon=system-search
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+NoDisplay=true

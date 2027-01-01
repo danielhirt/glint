@@ -1,0 +1,517 @@
+window.glint-window,
+window.glint-window.background,
+window.glint-window.csd,
+window.glint-window > contents {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-radius: 16px;
+}
+
+.glint-surface {
+    border-radius: 16px;
+    border-width: 1px;
+    border-style: solid;
+    margin: 0;
+}
+
+.glint-dark .glint-surface {
+    background-color: rgba(24, 24, 28, 0.96);
+    border-color: rgba(255, 255, 255, 0.13);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    color: rgba(245, 245, 247, 0.95);
+}
+
+.glint-light .glint-surface {
+    background-color: rgba(249, 249, 252, 0.97);
+    border-color: rgba(0, 0, 0, 0.11);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    color: rgba(22, 22, 26, 0.94);
+}
+
+/* Search header */
+.glint-search-header {
+    min-height: 54px;
+    padding: 0 16px 0 18px;
+}
+
+.glint-dark .glint-search-header.glint-has-body {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.glint-light .glint-search-header.glint-has-body {
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.glint-search-icon {
+    opacity: 0.42;
+    margin-right: 11px;
+}
+
+entry.glint-search-entry {
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 18px;
+    font-weight: 400;
+    line-height: 1.35;
+    min-height: 38px;
+    padding: 2px 0;
+}
+
+entry.glint-search-entry > text,
+entry.glint-search-entry > text > placeholder {
+    line-height: 1.35;
+    padding: 2px 0;
+}
+
+entry.glint-search-entry:focus-within {
+    outline: none;
+    box-shadow: none;
+}
+
+.glint-dark entry.glint-search-entry {
+    color: rgba(245, 245, 247, 0.96);
+    caret-color: rgba(245, 245, 247, 0.92);
+}
+
+.glint-light entry.glint-search-entry {
+    color: rgba(22, 22, 26, 0.94);
+    caret-color: rgba(22, 22, 26, 0.90);
+}
+
+.glint-mode-pill {
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    margin-left: 8px;
+}
+
+.glint-dark .glint-mode-pill {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(245, 245, 247, 0.78);
+}
+
+.glint-light .glint-mode-pill {
+    background-color: rgba(0, 0, 0, 0.07);
+    color: rgba(22, 22, 26, 0.72);
+}
+
+/* Section header */
+.glint-section-header {
+    padding: 8px 18px 3px 18px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+    opacity: 0.44;
+}
+
+/* Result list */
+list.glint-results-list {
+    background: transparent;
+    padding: 4px 0 6px 0;
+}
+
+list.glint-results-list > row {
+    min-height: 36px;
+    margin: 1px 8px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    outline: none;
+    transition: background-color 80ms ease;
+}
+
+list.glint-results-list > row:focus {
+    outline: none;
+}
+
+.glint-dark list.glint-results-list > row:hover {
+    background-color: rgba(255, 255, 255, 0.045);
+}
+
+.glint-light list.glint-results-list > row:hover {
+    background-color: rgba(0, 0, 0, 0.035);
+}
+
+.glint-dark list.glint-results-list > row:selected {
+    background-color: rgba(255, 255, 255, 0.095);
+    border-color: rgba(255, 255, 255, 0.07);
+    color: rgba(248, 248, 250, 0.98);
+}
+
+.glint-light list.glint-results-list > row:selected {
+    background-color: rgba(0, 0, 0, 0.075);
+    border-color: rgba(0, 0, 0, 0.06);
+    color: rgba(18, 18, 22, 0.96);
+}
+
+.glint-results-scroll scrollbar {
+    background: transparent;
+    border: none;
+}
+
+.glint-results-scroll scrollbar slider {
+    min-width: 4px;
+    border-radius: 999px;
+    margin: 4px 2px;
+}
+
+.glint-dark .glint-results-scroll scrollbar slider {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.glint-light .glint-results-scroll scrollbar slider {
+    background-color: rgba(0, 0, 0, 0.16);
+}
+
+.glint-icon-box {
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 6px;
+}
+
+.glint-dark .glint-icon-box.glint-icon-tinted {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(245, 245, 247, 0.78);
+}
+
+.glint-light .glint-icon-box.glint-icon-tinted {
+    background-color: rgba(0, 0, 0, 0.07);
+    color: rgba(22, 22, 26, 0.72);
+}
+
+.glint-row-title {
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    padding: 2px 0;
+}
+
+.glint-row-subtitle {
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.46;
+}
+
+.glint-running-dot {
+    min-width: 5px;
+    min-height: 5px;
+    border-radius: 999px;
+    background-color: #34c759;
+}
+
+.glint-keyword-pill {
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.35;
+}
+
+.glint-dark .glint-keyword-pill {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(245, 245, 247, 0.74);
+}
+
+.glint-light .glint-keyword-pill {
+    background-color: rgba(0, 0, 0, 0.07);
+    color: rgba(22, 22, 26, 0.70);
+}
+
+.glint-row-badge {
+    font-size: 12px;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.44;
+}
+
+.glint-empty-label {
+    font-size: 13px;
+    line-height: 1.35;
+    opacity: 0.46;
+    padding: 20px 18px;
+}
+
+/* Inline snippet editor */
+.glint-editor {
+    padding: 16px 18px 14px 18px;
+}
+
+.glint-editor-icon {
+    opacity: 0.65;
+}
+
+.glint-editor-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    padding: 2px 0;
+}
+
+.glint-editor-subtitle {
+    font-size: 12px;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.46;
+}
+
+.glint-caption {
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    padding: 1px 0;
+    opacity: 0.50;
+}
+
+.glint-input-box {
+    border-radius: 8px;
+    border-width: 1px;
+    border-style: solid;
+    padding: 2px 8px;
+}
+
+.glint-dark .glint-input-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+}
+
+.glint-light .glint-input-box {
+    background-color: rgba(0, 0, 0, 0.04);
+    border-color: rgba(0, 0, 0, 0.10);
+}
+
+entry.glint-editor-entry {
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    min-height: 32px;
+    font-size: 14px;
+    line-height: 1.35;
+    padding: 2px 2px;
+}
+
+entry.glint-editor-entry > text,
+entry.glint-editor-entry > text > placeholder {
+    line-height: 1.35;
+    padding: 2px 0;
+}
+
+entry.glint-editor-entry:focus-within {
+    outline: none;
+    box-shadow: none;
+}
+
+.glint-dark entry.glint-editor-entry {
+    color: rgba(245, 245, 247, 0.96);
+    caret-color: rgba(245, 245, 247, 0.92);
+}
+
+.glint-light entry.glint-editor-entry {
+    color: rgba(22, 22, 26, 0.94);
+    caret-color: rgba(22, 22, 26, 0.90);
+}
+
+entry.glint-editor-entry.glint-mono {
+    font-family: monospace;
+    font-size: 13px;
+}
+
+.glint-content-box {
+    border-radius: 8px;
+    border-width: 1px;
+    border-style: solid;
+    min-height: 124px;
+}
+
+.glint-dark .glint-content-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+}
+
+.glint-light .glint-content-box {
+    background-color: rgba(0, 0, 0, 0.04);
+    border-color: rgba(0, 0, 0, 0.10);
+}
+
+textview.glint-content-view,
+textview.glint-content-view text {
+    background: transparent;
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.glint-dark textview.glint-content-view text {
+    color: rgba(245, 245, 247, 0.96);
+    caret-color: rgba(245, 245, 247, 0.96);
+}
+
+.glint-light textview.glint-content-view text {
+    color: rgba(22, 22, 26, 0.94);
+    caret-color: rgba(22, 22, 26, 0.94);
+}
+
+.glint-placeholder-help {
+    font-size: 11px;
+    line-height: 1.35;
+    padding: 1px 0;
+    opacity: 0.44;
+}
+
+/* Inline confirmation prompt */
+.glint-confirm {
+    padding: 20px 20px 16px 20px;
+}
+
+.glint-confirm-badge {
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 10px;
+}
+
+.glint-dark .glint-confirm-badge {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.glint-light .glint-confirm-badge {
+    background-color: rgba(0, 0, 0, 0.07);
+}
+
+.glint-dark .glint-confirm-badge.glint-destructive {
+    background-color: rgba(255, 69, 58, 0.22);
+    color: #ff453a;
+}
+
+.glint-light .glint-confirm-badge.glint-destructive {
+    background-color: rgba(255, 59, 48, 0.14);
+    color: #d70015;
+}
+
+.glint-confirm-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    padding: 2px 0;
+}
+
+.glint-confirm-message {
+    font-size: 13px;
+    line-height: 1.4;
+    padding: 1px 0;
+    opacity: 0.72;
+}
+
+button.glint-btn-cancel,
+button.glint-btn-confirm {
+    border-radius: 7px;
+    padding: 5px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.35;
+    box-shadow: none;
+    background-image: none;
+}
+
+.glint-dark button.glint-btn-cancel {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(245, 245, 247, 0.94);
+}
+
+.glint-light button.glint-btn-cancel {
+    background-color: rgba(0, 0, 0, 0.07);
+    border: 1px solid rgba(0, 0, 0, 0.11);
+    color: rgba(22, 22, 26, 0.92);
+}
+
+button.glint-btn-confirm {
+    background-color: #0a84ff;
+    border: 1px solid transparent;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+button.glint-btn-confirm.glint-destructive {
+    background-color: rgba(255, 69, 58, 0.90);
+    color: #ffffff;
+}
+
+/* Shared footer */
+.glint-footer {
+    min-height: 36px;
+    padding: 0 16px 0 18px;
+    border-bottom-left-radius: 15px;
+    border-bottom-right-radius: 15px;
+}
+
+.glint-dark .glint-footer {
+    background-color: rgba(255, 255, 255, 0.035);
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.glint-light .glint-footer {
+    background-color: rgba(0, 0, 0, 0.03);
+    border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.glint-footer-mark {
+    font-size: 11px;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.42;
+}
+
+.glint-status-label {
+    font-size: 12px;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.46;
+}
+
+.glint-status-label.glint-status-active {
+    opacity: 0.86;
+}
+
+.glint-hint-title {
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.35;
+    padding: 2px 0;
+    opacity: 0.64;
+}
+
+.glint-keycap {
+    border-radius: 5px;
+    border-width: 1px;
+    border-style: solid;
+    padding: 1px 5px;
+    min-width: 20px;
+    min-height: 19px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.35;
+}
+
+.glint-dark .glint-keycap {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: rgba(245, 245, 247, 0.76);
+}
+
+.glint-light .glint-keycap {
+    background-color: rgba(0, 0, 0, 0.055);
+    border-color: rgba(0, 0, 0, 0.10);
+    color: rgba(22, 22, 26, 0.72);
+}

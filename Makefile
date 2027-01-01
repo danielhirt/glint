@@ -1,9 +1,13 @@
+UNAME_S := $(shell uname -s)
+
+.PHONY: test lint build core app run install clean
+
+ifeq ($(UNAME_S),Darwin)
+
 APP_BUNDLE := build/Glint.app
 INSTALL_DIR ?= /Applications
 MACOSX_DEPLOYMENT_TARGET ?= 13.0
 CODESIGN_IDENTITY ?= -
-
-.PHONY: test lint build core app run install clean
 
 test: core
 	cargo test --workspace
@@ -54,3 +58,53 @@ clean:
 	cargo clean
 	cd macos && swift package clean
 	rm -rf build
+
+else
+
+LINUX_BIN := linux/target/release/glint
+INSTALL_DIR ?= $(HOME)/.local/bin
+DESKTOP_DIR ?= $(HOME)/.local/share/applications
+
+test:
+	cargo test --workspace
+	cargo test --manifest-path linux/Cargo.toml
+
+lint:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo fmt --manifest-path linux/Cargo.toml -- --check
+	cargo clippy --manifest-path linux/Cargo.toml --all-targets -- -D warnings
+
+core:
+	cargo build --release -p glint-core
+
+build:
+	cargo build --release --manifest-path linux/Cargo.toml
+
+app: build
+
+run: build
+	@"$(LINUX_BIN)" quit 2>/dev/null || true
+	@for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+		pgrep -x glint >/dev/null 2>&1 || break; \
+		sleep 0.05; \
+	done
+	nohup "$(LINUX_BIN)" open >/dev/null 2>&1 &
+
+install: build
+	@set -euo pipefail; \
+	"$(LINUX_BIN)" quit 2>/dev/null || true; \
+	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+		pgrep -x glint >/dev/null 2>&1 || break; \
+		sleep 0.05; \
+	done; \
+	mkdir -p "$(INSTALL_DIR)" "$(DESKTOP_DIR)"; \
+	install -m 755 "$(LINUX_BIN)" "$(INSTALL_DIR)/glint"; \
+	sed "s|^Exec=glint |Exec=$(INSTALL_DIR)/glint |" linux/glint.desktop.in > "$(DESKTOP_DIR)/glint.desktop"
+
+clean:
+	cargo clean
+	cargo clean --manifest-path linux/Cargo.toml
+	rm -rf build
+
+endif

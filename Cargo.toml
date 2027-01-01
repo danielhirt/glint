@@ -3,6 +3,7 @@ members = [
     "crates/glint-core",
     "crates/glint-ffi",
 ]
+exclude = ["linux"]
 resolver = "2"
 
 [workspace.package]

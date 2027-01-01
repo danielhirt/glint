@@ -20,16 +20,27 @@ Keep Glint minimal and local-first. Stick to app launching, running-app switchin
   - `LauncherPanel.swift`: Non-activating `NSPanel`, contextual section headers, inline snippet editor, inline action confirmation prompt, keyboard navigation, and result rendering.
   - `AppDelegate.swift`: App lifecycle, `didActivateApplicationNotification` tracking, reload-on-open checks, optional menu bar item, and action dispatch.
 
-Put new logic in `glint-core` whenever it doesn't directly touch AppKit, Carbon, or OS APIs.
+- **`linux/`** holds the native Rust + GTK 4 frontend linking `glint-core` directly (`linux/Cargo.toml`, excluded from the root Cargo workspace so macOS builds don't require GTK 4 headers):
+  - `main.rs`: CLI subcommands (`toggle`, `open`, `close`, `new-snippet`, `reload`, `daemon`, `quit`) and GTK application bootstrap.
+  - `ipc.rs`: Lightweight single-instance Unix socket server/client at `$XDG_RUNTIME_DIR/glint.sock`.
+  - `apps.rs`: XDG `.desktop` discovery, directory-mtime catalog cache, window-class matching, `uwsm`/detached app launching, and `xdg-open`/`FileManager1` file actions.
+  - `compositor.rs`: Hyprland Unix socket IPC (`clients`, `activewindow`, `monitors`, `focuswindow`, `closewindow`, `sendshortcut`, and `.socket2.sock` live event listener) with graceful generic fallback.
+  - `file_search.rs`: Cancellable breadth-first local file search and direct-path resolution.
+  - `paste.rs`: Wayland (`wl-copy`/`wl-paste`) and X11 clipboard helpers, snippet auto-paste (terminal-aware `Ctrl+Shift+V` vs `Ctrl+V`), and clipboard restoration.
+  - `system_actions.rs`: Extensible `SystemActionHandler` trait and `SystemActionExecutor` registry (`empty_trash`, `sleep`, `close_all_apps`).
+  - `ui.rs` & `style.css`: GTK 4 + `gtk4-layer-shell` overlay panel (with floating-window fallback), active-monitor placement, contextual section headers, inline snippet editor, inline action confirmation prompt, and dark/light theming.
+  - `app.rs`: Controller wiring `glint-core::Engine`, compositor events, IPC commands, reload-on-open checks, and action dispatch.
+
+Put new logic in `glint-core` whenever it doesn't directly touch AppKit, Carbon, GTK, or OS APIs.
 
 ## Common commands
 
-- Run Rust and Swift tests: `make test`
+- Run tests: `make test`
 - Check Rust formatting and clippy lints: `make lint`
-- Build the Rust staticlib and Swift binary: `make build`
-- Build and sign `build/Glint.app`: `make app`
+- Build the frontend binary: `make build`
+- Build (and on macOS, sign `build/Glint.app`): `make app`
 - Build and launch locally (replacing any running instance): `make run`
-- Build, copy to `/Applications/Glint.app`, and launch: `make install`
+- Build and install (`/Applications/Glint.app` on macOS, `~/.local/bin/glint` on Linux): `make install`
 - Clean build outputs: `make clean`
 
 ## Conventions

@@ -1,6 +1,6 @@
 # Glint
 
-Glint is a fast, local-first command launcher for launching apps, switching between running apps, expanding text snippets, and finding local files. It runs on macOS today, with a platform-agnostic Rust core built for a future Linux frontend.
+Glint is a fast, local-first command launcher for launching apps, switching between running apps, expanding text snippets, and finding local files. It runs natively on macOS and Linux (Wayland/Hyprland and X11), backed by a shared platform-agnostic Rust core.
 
 ## What Glint does
 
@@ -12,22 +12,31 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
 
 ## Requirements
 
+### macOS
+
 - macOS 13 or newer
 - Rust (`cargo` / `rustc`)
 - Swift toolchain (Xcode or Command Line Tools)
 
+### Linux
+
+- Rust (`cargo` / `rustc`)
+- GTK 4 (`gtk4`) and `gtk4-layer-shell` (for Wayland overlay surfaces on Hyprland/wlroots compositors; falls back to a floating GTK 4 window elsewhere)
+- `wl-clipboard` (`wl-copy` / `wl-paste`) on Wayland, or `xclip` / `xsel` on X11
+- Optional: `uwsm` (automatically used for detached app scopes when active), `gio` (for Trash emptying), `gdbus` (for `org.freedesktop.FileManager1` reveal)
+
 ## Build and run
 
-1. Run the Rust and Swift tests:
+1. Run tests:
 
    ```sh
    make test
    ```
 
-2. Build and sign the local app bundle (`build/Glint.app`):
+2. Build locally:
 
    ```sh
-   make app
+   make app    # macOS: builds & signs build/Glint.app; Linux: builds linux/target/release/glint
    ```
 
 3. Launch Glint (replacing any running instance):
@@ -36,19 +45,35 @@ Glint is a fast, local-first command launcher for launching apps, switching betw
    make run
    ```
 
-To remove build outputs, run `make clean`. To check formatting and lints, run `make lint`. To install or update `/Applications/Glint.app` and launch it from there, run `make install`.
+To remove build outputs, run `make clean`. To check formatting and lints, run `make lint`. To install, run `make install` (`/Applications/Glint.app` on macOS, `~/.local/bin/glint` on Linux).
+
+### Linux & Hyprland hotkey setup
+
+On Hyprland, Glint automatically registers the `hotkey` from `~/.config/glint/config.toml` (default `alt+space`) via Hyprland IPC while running—without touching your Hyprland config or overwriting existing binds—and unregisters it cleanly on `glint quit`.
+
+To start Glint automatically on first keypress even before the daemon is running (or on other Wayland/X11 compositors), bind a shortcut to `glint toggle` (which communicates over `$XDG_RUNTIME_DIR/glint.sock` and starts the daemon if needed):
+
+```lua
+-- Hyprland (Lua config)
+hl.bind("ALT + space", hl.dsp.exec_cmd("glint toggle"), { description = "Toggle Glint" })
+```
+
+```ini
+# Hyprland (Hyprlang config)
+bind = ALT, space, exec, glint toggle
+```
 
 ## Keyboard controls
 
-- **Open or close:** `Option+Space` (configurable)
-- **Move selection:** `Up` / `Down` or `Ctrl+P` / `Ctrl+N`
+- **Open or close:** `Option+Space` / `Alt+Space` (configurable via `hotkey`; auto-registered on macOS and Hyprland, or bind `glint toggle` in your compositor)
+- **Move selection:** `Up` / `Down` (macOS: `Ctrl+P` / `Ctrl+N`; Linux: `Ctrl+K` / `Ctrl+J`)
 - **Launch app, switch to running app, paste snippet, or open file:** `Return`
-- **Reveal app or file in Finder, or copy snippet without pasting:** `Cmd+Return`
+- **Reveal app or file in Finder / file manager, or copy snippet without pasting:** `Cmd+Return` (macOS) / `Ctrl+Return` (Linux)
 - **Filter to snippets only:** start your query with `;`
-- **Create a new snippet inline:** `Cmd+N` (save with `Cmd+Return`, cancel with `Esc`)
-- **Edit the selected snippet inline:** `Cmd+E`
-- **Delete the selected snippet (or the snippet being edited):** `Cmd+Delete` twice to confirm
-- **Reload config, snippets, and apps:** `Cmd+R`
+- **Create a new snippet inline:** `Cmd+N` (macOS) / `Ctrl+N` (Linux) — save with `Cmd/Ctrl+Return`, cancel with `Esc`
+- **Edit the selected snippet inline:** `Cmd+E` (macOS) / `Ctrl+E` (Linux)
+- **Delete the selected snippet (or the snippet being edited):** `Cmd+Delete` (macOS) / `Ctrl+Delete` or `Ctrl+Shift+Backspace` (Linux) twice to confirm
+- **Reload config, snippets, and apps:** `Cmd+R` (macOS) / `Ctrl+R` (Linux)
 - **Close panel:** `Esc`
 
 If you want `Return` to paste snippets directly into the previous app, grant Glint Accessibility access in **System Settings > Privacy & Security > Accessibility**. After pasting, Glint restores your previous clipboard contents. Without Accessibility access, Glint copies the expanded snippet to your clipboard and leaves pasting to you.
@@ -106,8 +131,7 @@ Typing an exact `keyword` always ranks that snippet first. Supported placeholder
 - `crates/glint-core`: Platform-agnostic Rust library for config parsing, accent-insensitive fuzzy matching, frecency and per-query scoring, suggestion ranking, snippet rendering, and file result ranking.
 - `crates/glint-ffi`: Minimal C ABI static library (`libglint_ffi.a`) and header (`include/glint_core.h`) bridging `glint-core` to non-Rust UI shells.
 - `macos/`: Thin Swift and AppKit shell handling the floating `NSPanel`, Carbon global hotkey, `.app` discovery, OS-wide app-activation observation, Spotlight `MDQuery` fallback file search, and pasteboard actions.
-
-A future Linux frontend can link `glint-core` directly as a Rust crate and share the same `~/.config/glint/` files.
+- `linux/`: Native Rust + GTK 4 (`gtk4-layer-shell`) shell linking `glint-core` directly, with XDG `.desktop` discovery, Hyprland IPC window tracking and switching, Unix socket single-instance control, cancellable local file search, clipboard/snippet pasting, and Linux system actions.
 
 ## License
 
